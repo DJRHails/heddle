@@ -34,7 +34,7 @@
 
 import { makeContexts } from "./contexts.ts";
 import { makeDecisions } from "./decisions.ts";
-import { realClock } from "./determinism.ts";
+import { exemptFromGuards, realClock } from "./determinism.ts";
 import { callKey, judgeKey, type Journal, type JournalRecord } from "./journal.ts";
 import type {
   AgentOptions,
@@ -172,7 +172,7 @@ export function makeApi<Args>({
     let result: unknown;
     try {
       if (signal?.aborted) throw abortError();
-      result = await raceAbort(call((entry) => usage.push(entry)));
+      result = await raceAbort(exemptFromGuards(() => call((entry) => usage.push(entry))));
       journal.append({
         key,
         occurrence,

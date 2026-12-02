@@ -7,9 +7,12 @@
  * silently stops being that. `new Date(x)` with an explicit argument still works; timestamps
  * belong in `args` or get stamped after run() returns.
  *
- * The guards are process-global while installed (the runner process exists to run one script),
- * and backends capture the real clock before installation via `realClock`.
+ * The guards are process-global while installed (the runner process exists to run one script).
+ * Model calls run exempt (`exemptFromGuards`): a backend's nondeterminism is captured by the
+ * journal, and provider SDKs mint ids and timestamps freely.
  */
+
+import { AsyncLocalStorage } from "node:async_hooks";
 
 const RealDate = globalThis.Date;
 const realMathRandom = Math.random;
@@ -48,10 +51,26 @@ function calledFromPlatform(): boolean {
   return false;
 }
 
+const modelCall = new AsyncLocalStorage<true>();
+
+/**
+ * Run `call` (one backend or judge request) with the guards lifted for it and everything it
+ * awaits. The scope flows into the call, never back out: the script code that awaits the
+ * result resumes in its own context, guarded as before. That is why this works where it can't
+ * for undici (see `calledFromPlatform`): the scheduler, not the script, opens the scope.
+ */
+export function exemptFromGuards<T>(call: () => T): T {
+  return modelCall.run(true, call);
+}
+
+function exempt(): boolean {
+  return modelCall.getStore() === true || calledFromPlatform();
+}
+
 /** Install the guards. Returns a restore function; always call it (try/finally). */
 export function installDeterminismGuards(): () => void {
   Math.random = () => {
-    if (calledFromPlatform()) return realMathRandom();
+    if (exempt()) return realMathRandom();
     throw deterministicViolation(
       "Math.random()",
       "vary behaviour by index or by input instead",
@@ -61,7 +80,7 @@ export function installDeterminismGuards(): () => void {
   const GuardedDate = new Proxy(RealDate, {
     construct(target, argumentsList, newTarget) {
       if (argumentsList.length === 0) {
-        if (calledFromPlatform()) return Reflect.construct(target, [realNow()], newTarget);
+        if (exempt()) return Reflect.construct(target, [realNow()], newTarget);
         throw deterministicViolation(
           "argless new Date()",
           "pass timestamps in via args, e.g. new Date(args.startedAt)",
@@ -75,7 +94,7 @@ export function installDeterminismGuards(): () => void {
     get(target, property, receiver) {
       if (property === "now") {
         return () => {
-          if (calledFromPlatform()) return realNow();
+          if (exempt()) return realNow();
           throw deterministicViolation("Date.now()", "pass timestamps in via args");
         };
       }

@@ -150,6 +150,27 @@ describe("determinism guards", () => {
     expect(outcomes.withArg).toBe("allowed");
     expect(Date.now()).toBeGreaterThan(0); // restored after the run
   });
+
+  it("exempt model calls (provider SDKs mint ids and timestamps), but not the script after them", async () => {
+    const backend: Backend = async ({ prompt }) => {
+      await Promise.resolve(); // the exemption must survive the backend's own awaits
+      return `${prompt}:${typeof Math.random()}:${typeof Date.now()}:${typeof new Date()}`;
+    };
+    const outcome = await run(
+      async (w) => {
+        const reply = await w.agent("p");
+        let after = "allowed";
+        try {
+          Math.random();
+        } catch {
+          after = "threw";
+        }
+        return { reply, after };
+      },
+      { backend },
+    );
+    expect(outcome).toEqual({ reply: "p:number:number:object", after: "threw" });
+  });
 });
 
 describe("journal and resume", () => {
