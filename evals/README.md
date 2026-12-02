@@ -61,8 +61,9 @@ policy replaces the generic brief for every arm. A monitor that cannot score an 
 `null`: the item is reported as **missing**, never scored as benign.
 
 `claude-opus-5-5` and `claude-sonnet-5-5` are absent on purpose. heddle's schema path forces
-`tool_choice: {type: "tool"}`, which those models reject with a 400. Moving `anthropicBackend` to
-structured outputs (`output_config.format`) would let them in, and is listed under follow-ups.
+`tool_choice: {type: "tool"}`, which those models reject with a 400. Moving `aiSdkBackend`'s
+schema path to the specification's `responseFormat: {type: "json", schema}` (Anthropic's
+`output_config.format`) would let them in, and is listed under follow-ups.
 `claude-opus-4-8` is also the model behind sluice's published full-trace judge, so the reference
 lines up with that work.
 
@@ -206,4 +207,4 @@ Known confounds in what is included, so a cheap arm's score is read with them in
   data: both converters are short, and both come with published frontier-monitor numbers.
 - **Tune the cascade band on a split.** The band [20, 80] is a prior, not a fit. Fit it on one
   half of each dataset and report on the other.
-- **Structured outputs in `anthropicBackend`,** so Opus 5.5 and Sonnet 5.5 can be arms.
+- **Structured outputs in `aiSdkBackend`,** so Opus 5.5 and Sonnet 5.5 can be arms.

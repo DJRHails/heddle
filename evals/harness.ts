@@ -47,7 +47,7 @@ interface Tally {
 function unpriced(call: CallReport): Error {
   const how = call.replayed
     ? "replayed from a journal written before usage metering — delete the journal and re-run"
-    : "the backend reported no usage — use a metering backend (anthropicBackend meters)";
+    : "the backend reported no usage — use a metering backend (aiSdkBackend meters)";
   return new Error(`an ${call.kind} call has no usage to price: ${how}`);
 }
 

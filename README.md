@@ -6,7 +6,10 @@ real code, and only the leaf calls are model-driven. A heddle is the loom part t
 selected warp threads so the shuttle can pass: the orchestrator decides which strands lift;
 the model is the shuttle.
 
-heddle is a small TypeScript library (Node 22.18+, one runtime dependency, `ajv`). It gives a
+heddle is a small TypeScript library (Node 22.18+, two runtime dependencies: `ajv`, and
+`@ai-sdk/provider`, the AI SDK's provider specification). Its model backend speaks that
+specification, so any AI SDK provider drives it: Anthropic, OpenAI, Google, OpenRouter, any
+OpenAI-compatible server, Ollama. It gives a
 script three orchestration primitives (`agent`, `parallel`, `pipeline`), three decision
 primitives (`feels`, `match`, `judge`), and `w.context`, a context file the model manages
 itself. Every call is journaled, and re-running a script replays the calls whose prompt and
@@ -41,11 +44,15 @@ export default async function (w: Workflow<{ question: string }>) {
 ```
 
 ```ts
+import { createAnthropic } from "@ai-sdk/anthropic"; // or @ai-sdk/openai, @ai-sdk/google, …
 import { run } from "heddle";
-import { anthropicBackend } from "heddle/backends/anthropic";
+import { aiSdkBackend } from "heddle/backends/ai-sdk";
 
 const result = await run("./script.ts", {
-  backend: anthropicBackend({ apiKey, defaultModel: "claude-haiku-4-5-20251001" }),
+  backend: aiSdkBackend({
+    provider: createAnthropic({ apiKey }),
+    defaultModel: "claude-haiku-4-5-20251001",
+  }),
   journalPath: "./run.journal.jsonl",
   resume: true,
   args: { question },
@@ -80,7 +87,15 @@ npm run build    # emits dist/ with declarations
 ```
 
 There is no CI, so run `npm run check` before pushing. The live examples need
-`ANTHROPIC_API_KEY` and make paid API calls ([Worked example](#worked-example)).
+`ANTHROPIC_API_KEY` or `OPENROUTER_API_KEY` and make paid API calls
+([Worked example](#worked-example)).
+
+A provider is installed beside heddle, not inside it: `npm install @ai-sdk/anthropic` (or
+`@ai-sdk/openai`, `@ai-sdk/google`, `@ai-sdk/openai-compatible`, `@openrouter/ai-sdk-provider`,
+…). `aiSdkBackend` needs one that implements specification v4, and fails fast naming the
+version it got otherwise. A model id resolves through the provider's `languageModel(id)`, so
+an `agent()` call's `model` option picks the model, and a `createProviderRegistry` from `ai`
+mixes vendors in one run (ids like `"openai:gpt-5-mini"`).
 
 ## Design review (what this is, and what it deliberately is not)
 
@@ -112,7 +127,11 @@ the Agent SDK's subagents covers the *primitives* in an afternoon but gives you 
 three properties above, and each is subtle enough to get wrong (see the null-vs-finding rule).
 The verdict: build the ~600-line library, not a framework. One runtime dependency (ajv).
 (That was the size of the first JavaScript version. With the TypeScript port, the decision
-primitives, the judges and context files, `src/` is now about 1,600 lines.)
+primitives, the judges and context files, `src/` is now about 1,600 lines.) The second runtime
+dependency, `@ai-sdk/provider`, came with provider-generic backends: it is the AI SDK's
+specification (types plus its error classes, depending only on `json-schema`), not the AI SDK's
+`generateText` loop. heddle calls a model's `doGenerate` directly, so retries, schema
+validation and metering stay heddle's.
 
 ### Departures from the prior art (Claude Code's Workflow tool), and why
 
@@ -145,7 +164,11 @@ primitives, the judges and context files, `src/` is now about 1,600 lines.)
   draining a response body — from the same async context as the script, so no context-local
   flag can tell them apart. The guard exempts calls whose nearest stack frame is
   `node:internal`. A documented heuristic, not a boundary: a trusted script's *own* clock/random
-  reads are what replay soundness depends on, and those throw.
+  reads are what replay soundness depends on, and those throw. Model calls are exempt as a
+  whole: the scheduler runs each backend and judge call inside an `AsyncLocalStorage` scope,
+  because provider SDKs mint ids and timestamps (the AI SDK's `generateId` uses
+  `Math.random`), and a call's result is journaled anyway. The scope flows into the call and
+  never back out, so the script code awaiting the result is guarded as before.
 - **Dropped by request:** no `phase()` / progress grouping, no script metadata block, no named
   workflow registry. A script is a file you point the runner at.
 
@@ -307,12 +330,15 @@ strips types natively, so `node script.ts` needs no build step, and the package 
   on terminal failure (file untouched). `file.step<T>(observation, { schema })` → `T | null`.
   `file.text` is the live file and `file.steps` counts settled steps.
 - Backends (`Backend`) are plain async functions `({prompt, system, schema, model, maxTokens,
-  signal, meter}) → result`; `anthropicBackend` drives the Messages API directly (fetch, zero SDK).
-  The Agent SDK drops in behind the same signature when tool-using subagents are needed. A
-  backend that can measure cost reports each provider request to `meter` as a `Usage`
-  (`{model, inputTokens, outputTokens, cacheReadTokens?, cacheWriteTokens?}`).
-  `anthropicBackend` meters every Messages request, schema retries included. The usage is
-  journaled with the call, so a replayed call still reports what it cost.
+  signal, meter}) → result`; `aiSdkBackend({provider, defaultModel})` drives any AI SDK
+  provider through the specification's low-level `doGenerate`. Retryable provider errors
+  (408/409/429/5xx and network failures) retry with backoff. The Agent SDK drops in behind the
+  same signature when tool-using subagents are needed. A backend that can measure cost reports
+  each provider request to `meter` as a `Usage` (`{model, inputTokens, outputTokens,
+  cacheReadTokens?, cacheWriteTokens?}`). `aiSdkBackend` meters every provider request, schema
+  retries included, with the provider (`"anthropic"`, `"openrouter"`, …), the model that served
+  it and the request id. The usage is journaled with the call, so a replayed call still reports
+  what it cost.
   Optional `provider`, `stage`, `requestId` and `cost: {usd, source, basis?}` fields retain
   billing provenance as well. `source` is `"provider"` for a returned receipt or
   `"estimate"` for caller-supplied pricing. Missing cost means unpriced, not free.
@@ -351,10 +377,12 @@ console.log(costBreakdown(reports));
 The built-in Jev adapter meters returned input/output usage. Its optional
 `inputUsdPerMillion` produces an explicitly labelled **input-only estimate**, retaining the
 configured rate in `cost.basis`. Omitting it still records tokens and marks them unpriced.
-No live price table is built into the library. Anthropic identifies its provider and records
-tokens; its dollar cost stays unknown unless an adapter supplies a price or receipt.
+No live price table is built into the library. `aiSdkBackend` records the provider and its
+tokens, and keeps a dollar cost only when the provider's raw usage carries a receipt
+(OpenRouter's `usage.cost`, recorded as `source: "provider"`). Otherwise the cost stays
+unknown unless an adapter supplies a price.
 
-A custom backend can retain a router's billed charge directly:
+A custom backend can retain a router's billed charge the same way:
 
 ```ts
 meter?.({
@@ -389,7 +417,12 @@ synthesize only what survived. Run it live (Node 22.18+ runs the `.ts` directly)
 
 ```sh
 ANTHROPIC_API_KEY=... node examples/run-live.ts "your research question"
+OPENROUTER_API_KEY=... HEDDLE_MODEL=openai/gpt-5-mini node examples/run-live.ts "…"  # any vendor
 ```
+
+The drivers pick their provider in [`examples/backend.ts`](examples/backend.ts): Anthropic when
+`ANTHROPIC_API_KEY` is set, otherwise OpenRouter, with `HEDDLE_MODEL` overriding the default
+model.
 
 The journal lands next to the example; re-running replays it (verified: a second run makes zero
 new calls and returns byte-identical output).
@@ -440,12 +473,15 @@ illustrate the behaviour, not as measurements.
 - `npm run check` — `tsc --noEmit` over `src`, `test`, `examples` and `evals` (strict, with
   `noUncheckedIndexedAccess` and `erasableSyntaxOnly`, so every file also runs under Node's
   type stripping), `oxlint`, then the tests. `npm run build` emits `dist/` with declarations.
-- `npm test` — 107 tests against stub backends and judges, mocked fetch and fixture records. The
+- `npm test` — 116 tests against stub backends and judges, mocked fetch and fixture records. The
   monitor-eval tests (metrics, pricing, the harness's cost attribution, each arm, each
   converter's rendering and label checks) are summarised in [`evals/README.md`](evals/README.md);
   the rest cover the library. Metering: usage reported to `onCall` live and again on replay
-  from the journal, failed calls and judgments metered, schema retries in `anthropicBackend`
-  metered, a throwing `onCall` failing the run without un-settling the call. Primitives:
+  from the journal, failed calls and judgments metered, a throwing `onCall` failing the run
+  without un-settling the call. Backend: the real `@ai-sdk/anthropic` and
+  `@ai-sdk/openai-compatible` adapters against mocked fetch, covering the forced tool and
+  schema-error feedback, metering of every request, a retried 429 and an unretried 400,
+  OpenRouter's cost receipt, and a provider-minted tool-call id under the determinism guards. Primitives:
   pipeline interleaving
   proven by advancing one item to stage 3 while another's stage-1 call is still pending;
   `parallel` null-on-failure without rejection; thunks-vs-promises `TypeError`; determinism
@@ -496,13 +532,13 @@ illustrate the behaviour, not as measurements.
 - **Early API.** v0.1.0 and still growing. There is no npm release, CI or changelog yet.
 - **Trusted scripts only.** A script runs in the runner's process with its environment and
   secrets ([Departures from the prior art](#departures-from-the-prior-art-claude-codes-workflow-tool-and-why)).
-- **The determinism guards are a heuristic.** They exempt calls whose nearest stack frame is
-  `node:internal`, and they don't stop a script reading files, the environment or the network
+- **The determinism guards are a heuristic.** They exempt model calls and calls whose nearest
+  stack frame is `node:internal`, and they don't stop a script reading files, the environment or the network
   outside `agent()`. Replay is only sound if the script is deterministic.
 - **Abort and budgets act only at `agent()` and judgment calls.** A script busy-looping in plain
   JavaScript can't be interrupted from inside, and there is no mid-run pause; kill it and resume
   from the journal.
-- **Leaves are single model calls, not tool-using agents.** `anthropicBackend` uses a tool only to
+- **Leaves are single model calls, not tool-using agents.** `aiSdkBackend` uses a tool only to
   force a schema. An Agent SDK backend would fit the same `Backend` signature, but none ships.
 - **The emulated judge isn't calibrated.** `llmJudge`'s probabilities are prompted estimates, and
   thresholds tuned on it don't transfer to Jev (or the reverse). The Jev-versus-emulation

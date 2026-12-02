@@ -2,9 +2,8 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
-import { anthropicBackend } from "../src/backends/anthropic.ts";
 import { llmJudge } from "../src/judges/llm.ts";
 import { run, type Backend, type CallReport, type Usage, type Workflow } from "../src/index.ts";
 
@@ -21,8 +20,6 @@ const meteredBackend: Backend = async ({ prompt, meter }) => {
 };
 
 describe("usage metering", () => {
-  afterEach(() => vi.unstubAllGlobals());
-
   it("journals each call's usage and reports it live, then replayed from the journal", async () => {
     const journalPath = join(mkdtempSync(join(tmpdir(), "heddle-meter-")), "run.jsonl");
     const script = async (w: Workflow) => w.agent("hello");
@@ -80,41 +77,5 @@ describe("usage metering", () => {
     expect(reports.map((c) => c.status)).toEqual(["ok"]);
     const entries = readFileSync(journalPath, "utf8").trim().split("\n");
     expect(entries.map((line) => (JSON.parse(line) as { status: string }).status)).toEqual(["ok"]);
-  });
-
-  it("anthropicBackend meters every Messages request, schema retries included", async () => {
-    const reply = (input: unknown) =>
-      new Response(
-        JSON.stringify({
-          content: [{ type: "tool_use", id: "t", name: "structured_output", input }],
-          usage: { input_tokens: 50, output_tokens: 5, cache_read_input_tokens: 10 },
-        }),
-        { status: 200 },
-      );
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(reply({ wrong: true }))
-      .mockResolvedValueOnce(reply({ score: 3 }));
-    vi.stubGlobal("fetch", fetchMock);
-
-    const seen: Usage[] = [];
-    const backend = anthropicBackend({ apiKey: "k", defaultModel: "claude-haiku-4-5" });
-    const schema = {
-      type: "object",
-      properties: { score: { type: "number" } },
-      required: ["score"],
-      additionalProperties: false,
-    };
-    const payload = await backend({ prompt: "p", schema, meter: (u) => seen.push(u) });
-    expect(payload).toEqual({ score: 3 });
-    const one = {
-      model: "claude-haiku-4-5",
-      provider: "anthropic",
-      inputTokens: 50,
-      outputTokens: 5,
-      cacheReadTokens: 10,
-      cacheWriteTokens: 0,
-    };
-    expect(seen).toEqual([one, one]);
   });
 });

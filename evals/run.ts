@@ -13,7 +13,9 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { parseArgs } from "node:util";
 
-import { anthropicBackend } from "../src/backends/anthropic.ts";
+import { createAnthropic } from "@ai-sdk/anthropic";
+
+import { aiSdkBackend } from "../src/backends/ai-sdk.ts";
 import { evaluateArm, type ArmResult } from "./harness.ts";
 import { readItems } from "./items.ts";
 import { ARMS, armByName } from "./monitors.ts";
@@ -51,7 +53,11 @@ const results = join(".data/evals/results", dataset);
 mkdirSync(journals, { recursive: true });
 mkdirSync(results, { recursive: true });
 
-const backend = anthropicBackend({ apiKey });
+// The arms name Anthropic model ids and evals/pricing.ts holds Anthropic list prices.
+const backend = aiSdkBackend({
+  provider: createAnthropic({ apiKey }),
+  defaultModel: "claude-haiku-4-5-20251001",
+});
 const settled: ArmResult[] = [];
 for (const arm of selected) {
   const result = await evaluateArm(dataset, items, arm, {
