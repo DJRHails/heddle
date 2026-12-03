@@ -87,7 +87,7 @@ npm run build    # emits dist/ with declarations
 ```
 
 There is no CI, so run `npm run check` before pushing. The live examples need
-`ANTHROPIC_API_KEY` or `OPENROUTER_API_KEY` and make paid API calls
+`ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY` or `SAIL_API_KEY` and make paid API calls
 ([Worked example](#worked-example)).
 
 A provider is installed beside heddle, not inside it: `npm install @ai-sdk/anthropic` (or
@@ -113,9 +113,11 @@ shelf bundles them small:
    could-not-adjudicate) and the report says which. Infrastructure failure must not read as a
    finding. Abort is the one exception: it propagates through everything, because an aborted
    run must unwind, not degrade into nulls.
-3. **Schema-forced structured output with bounded retries.** `opts.schema` forces the model
-   through a tool call whose `input_schema` is your JSON Schema; validation happens at the tool
-   layer (ajv) and a mismatch retries the model with the errors appended, at most
+3. **Schema-forced structured output with bounded retries.** `opts.schema` asks the provider
+   for JSON matching your JSON Schema, through its own mechanism (Anthropic's native
+   `output_config.format`, OpenAI's `json_schema`, or `json_object` mode with the schema in the
+   system prompt). No forced `tool_choice`, which Opus 5.5 and Sonnet 5.5 reject. heddle parses
+   and validates the reply (ajv) and a mismatch retries the model with the errors appended, at most
    `MAX_SCHEMA_RETRIES` times. Without a schema the final text is the return value — and the
    backend's system prompt says so explicitly, or you get "Done." back instead of data.
 
@@ -418,11 +420,16 @@ synthesize only what survived. Run it live (Node 22.18+ runs the `.ts` directly)
 ```sh
 ANTHROPIC_API_KEY=... node examples/run-live.ts "your research question"
 OPENROUTER_API_KEY=... HEDDLE_MODEL=openai/gpt-5-mini node examples/run-live.ts "…"  # any vendor
+HEDDLE_PROVIDER=sail SAIL_API_KEY=... node examples/smoke.ts    # one text + one schema call
 ```
 
-The drivers pick their provider in [`examples/backend.ts`](examples/backend.ts): Anthropic when
-`ANTHROPIC_API_KEY` is set, otherwise OpenRouter, with `HEDDLE_MODEL` overriding the default
-model.
+The drivers pick their provider in [`examples/backend.ts`](examples/backend.ts): Anthropic,
+OpenRouter or Sail Research, chosen by `HEDDLE_PROVIDER` or else by the first API key set.
+OpenRouter and Sail default to GLM 5.3 Flash; `HEDDLE_MODEL` overrides the model.
+[`examples/smoke.ts`](examples/smoke.ts) makes one text call and one schema call and prints
+each request's metered usage. Both OpenRouter and Sail passed it on 2026-12-03, for about
+$0.00007 on OpenRouter (which returns a cost receipt; Sail's usage carries none, so its
+requests are recorded as unpriced).
 
 The journal lands next to the example; re-running replays it (verified: a second run makes zero
 new calls and returns byte-identical output).
@@ -473,15 +480,16 @@ illustrate the behaviour, not as measurements.
 - `npm run check` — `tsc --noEmit` over `src`, `test`, `examples` and `evals` (strict, with
   `noUncheckedIndexedAccess` and `erasableSyntaxOnly`, so every file also runs under Node's
   type stripping), `oxlint`, then the tests. `npm run build` emits `dist/` with declarations.
-- `npm test` — 116 tests against stub backends and judges, mocked fetch and fixture records. The
+- `npm test` — 117 tests against stub backends and judges, mocked fetch and fixture records. The
   monitor-eval tests (metrics, pricing, the harness's cost attribution, each arm, each
   converter's rendering and label checks) are summarised in [`evals/README.md`](evals/README.md);
   the rest cover the library. Metering: usage reported to `onCall` live and again on replay
   from the journal, failed calls and judgments metered, a throwing `onCall` failing the run
   without un-settling the call. Backend: the real `@ai-sdk/anthropic` and
-  `@ai-sdk/openai-compatible` adapters against mocked fetch, covering the forced tool and
-  schema-error feedback, metering of every request, a retried 429 and an unretried 400,
-  OpenRouter's cost receipt, and a provider-minted tool-call id under the determinism guards. Primitives:
+  `@ai-sdk/openai-compatible` adapters against mocked fetch, covering Anthropic's native
+  structured output for Opus 5.5 with no forced tool, `json_schema` and `json_object` modes
+  (fenced JSON tolerated), schema-error feedback, metering of every request, a retried 429 and
+  an unretried 400, and OpenRouter's cost receipt. Primitives:
   pipeline interleaving
   proven by advancing one item to stage 3 while another's stage-1 call is still pending;
   `parallel` null-on-failure without rejection; thunks-vs-promises `TypeError`; determinism
@@ -538,8 +546,8 @@ illustrate the behaviour, not as measurements.
 - **Abort and budgets act only at `agent()` and judgment calls.** A script busy-looping in plain
   JavaScript can't be interrupted from inside, and there is no mid-run pause; kill it and resume
   from the journal.
-- **Leaves are single model calls, not tool-using agents.** `aiSdkBackend` uses a tool only to
-  force a schema. An Agent SDK backend would fit the same `Backend` signature, but none ships.
+- **Leaves are single model calls, not tool-using agents.** `aiSdkBackend` passes no tools. An
+  Agent SDK backend would fit the same `Backend` signature, but none ships.
 - **The emulated judge isn't calibrated.** `llmJudge`'s probabilities are prompted estimates, and
   thresholds tuned on it don't transfer to Jev (or the reverse). The Jev-versus-emulation
   comparison in [Validation](#validation) covers two emails.
