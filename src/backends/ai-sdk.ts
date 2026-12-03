@@ -146,10 +146,25 @@ export function aiSdkBackend({ provider, defaultModel }: AiSdkConfig): Backend {
         },
         connection,
       );
-      return textOf(reply.content);
+      const text = textOf(reply.content);
+      if (!text) throwIfTruncated(reply, budget);
+      return text;
     }
     return structured({ prompt, system, schema, budget, connection });
   };
+}
+
+/**
+ * A reply cut off by the token budget before it said anything usable. Retrying with the same
+ * budget repeats the cut (reasoning models can spend all of it thinking), so this fails the
+ * call at once with the fix in the message, rather than returning "" or re-asking.
+ */
+function throwIfTruncated(reply: LanguageModelV4GenerateResult, budget: number): void {
+  if (reply.finishReason.unified !== "length") return;
+  throw new Error(
+    `the reply hit maxTokens (${budget}) before answering — reasoning models can spend the` +
+      " whole budget thinking; raise maxTokens",
+  );
 }
 
 /** A whole-reply markdown fence, which models in plain JSON mode sometimes add anyway. */
@@ -207,6 +222,7 @@ async function structured({
       connection,
     );
     const parsed = parseReply(reply);
+    if (parsed.error) throwIfTruncated(reply, budget);
     const errors = parsed.error ?? schemaErrors(schema, parsed.payload);
     if (!errors) return parsed.payload;
     if (attempt >= MAX_SCHEMA_RETRIES) {
