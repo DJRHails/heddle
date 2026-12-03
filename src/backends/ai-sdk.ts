@@ -8,10 +8,13 @@
  * stay heddle's and every provider request is metered once.
  *
  * Without a schema, the agent's final text is the return value — and the system prompt says so
- * explicitly, or the model answers "Done." instead of data. With a schema, the model is forced
- * through a structured_output tool whose input schema is the caller's JSON Schema; the payload
- * is validated here (ajv) and a shape mismatch retries the model with the validation errors
- * appended, bounded by MAX_SCHEMA_RETRIES. Transient failures (the provider's retryable
+ * explicitly, or the model answers "Done." instead of data. With a schema, the call asks for
+ * the specification's JSON response format and each provider picks its own mechanism:
+ * Anthropic's native `output_config.format` (its adapter falls back to a forced tool only on
+ * models that support neither), OpenAI's `json_schema`, or plain `json_object` mode. No forced
+ * `tool_choice`, which Opus 5.5 and Sonnet 5.5 reject. The reply is parsed and validated here
+ * (ajv) and a shape mismatch retries the model with the validation errors appended, bounded by
+ * MAX_SCHEMA_RETRIES. Transient failures (the provider's retryable
  * APICallErrors: 408/409/429/5xx and network errors) retry with backoff, also bounded; after
  * the bounds the call throws, which agent() records and resolves to null.
  */
@@ -24,7 +27,6 @@ import {
   type LanguageModelV4Content,
   type LanguageModelV4GenerateResult,
   type LanguageModelV4Message,
-  type LanguageModelV4ToolCall,
   type ProviderV4,
 } from "@ai-sdk/provider";
 
@@ -37,7 +39,7 @@ const RETURN_VALUE_CONTRACT =
   " answer itself, with no preamble, no meta-commentary, and no markdown fences unless the" +
   " answer is code.";
 
-const TOOL_NAME = "structured_output";
+const SCHEMA_NAME = "structured_output";
 
 export interface AiSdkConfig {
   /**
@@ -104,10 +106,6 @@ async function generate(
   return reply;
 }
 
-function isToolCall(part: LanguageModelV4Content): part is LanguageModelV4ToolCall {
-  return part.type === "tool-call" && part.toolName === TOOL_NAME;
-}
-
 function textOf(content: LanguageModelV4Content[]): string {
   return content
     .flatMap((part) => (part.type === "text" ? [part.text] : []))
@@ -154,13 +152,30 @@ export function aiSdkBackend({ provider, defaultModel }: AiSdkConfig): Backend {
   };
 }
 
-/** Parse the tool call's JSON input; an unparseable input is a schema failure, not a crash. */
-function parseInput(call: LanguageModelV4ToolCall): { payload?: unknown; error?: string } {
+/** A whole-reply markdown fence, which models in plain JSON mode sometimes add anyway. */
+const JSON_FENCE = /^```(?:json)?\s*\n(?<body>[\s\S]*?)\n?```$/i;
+
+/** Parse the reply's JSON; unparseable text is a schema failure, not a crash. */
+function parseReply(reply: LanguageModelV4GenerateResult): { payload?: unknown; error?: string } {
+  const text = (reply.structuredOutputText ?? textOf(reply.content)).trim();
+  if (!text) return { error: "the reply was empty" };
   try {
-    return { payload: JSON.parse(call.input) };
+    return { payload: JSON.parse(JSON_FENCE.exec(text)?.groups?.body ?? text) };
   } catch {
-    return { error: "the tool input was not valid JSON" };
+    return { error: "the reply was not valid JSON" };
   }
+}
+
+/**
+ * The system prompt for a schema call. The schema rides in the prompt as well as in
+ * `responseFormat`, because a provider without native structured outputs (an OpenAI-compatible
+ * server in `json_object` mode) drops the schema and keeps only "answer in JSON".
+ */
+function schemaSystem(system: string | undefined, schema: JsonSchema): string {
+  const contract =
+    "Answer with a single JSON value that conforms to this JSON Schema, and nothing else — no" +
+    ` prose, no markdown fences:\n${JSON.stringify(schema)}`;
+  return system ? `${system}\n\n${contract}` : contract;
 }
 
 async function structured({
@@ -176,58 +191,31 @@ async function structured({
   budget: number;
   connection: Connection;
 }): Promise<unknown> {
-  const tool = {
-    type: "function" as const,
-    name: TOOL_NAME,
-    description: "Return your answer as structured data matching the schema exactly.",
-    inputSchema: schema as JSONSchema7,
+  const responseFormat = {
+    type: "json" as const,
+    schema: schema as JSONSchema7,
+    name: SCHEMA_NAME,
+    description: "The answer, as structured data matching the schema exactly.",
   };
   const messages: LanguageModelV4Message[] = [
-    { role: "system", content: system ?? `Answer by calling the ${TOOL_NAME} tool.` },
+    { role: "system", content: schemaSystem(system, schema) },
     userText(prompt),
   ];
   for (let attempt = 0; ; attempt += 1) {
     const reply = await generate(
-      {
-        prompt: messages,
-        maxOutputTokens: budget,
-        tools: [tool],
-        toolChoice: { type: "tool", toolName: TOOL_NAME },
-      },
+      { prompt: messages, maxOutputTokens: budget, responseFormat },
       connection,
     );
-    const call = reply.content.find(isToolCall);
-    const parsed = call ? parseInput(call) : { error: "no tool call in reply" };
+    const parsed = parseReply(reply);
     const errors = parsed.error ?? schemaErrors(schema, parsed.payload);
     if (!errors) return parsed.payload;
     if (attempt >= MAX_SCHEMA_RETRIES) {
       throw new Error(`structured output failed schema after ${attempt + 1} attempts: ${errors}`);
     }
-    const correction =
-      `Your answer did not match the schema: ${errors}. Call the ${TOOL_NAME} tool again with` +
-      " a conforming payload.";
-    if (!call) {
-      const said = textOf(reply.content) || "(no answer)";
-      messages.push({ role: "assistant", content: [{ type: "text", text: said }] });
-      messages.push(userText(correction));
-      continue;
-    }
-    const { toolCallId } = call;
-    const input = parsed.payload ?? call.input;
-    const retried = { type: "tool-call" as const, toolCallId, toolName: TOOL_NAME, input };
+    const said = textOf(reply.content) || "(no answer)";
     messages.push(
-      { role: "assistant", content: [retried] },
-      {
-        role: "tool",
-        content: [
-          {
-            type: "tool-result",
-            toolCallId,
-            toolName: TOOL_NAME,
-            output: { type: "error-text", value: correction },
-          },
-        ],
-      },
+      { role: "assistant", content: [{ type: "text", text: said }] },
+      userText(`Your answer did not match the schema: ${errors}. Answer again with conforming JSON.`),
     );
   }
 }

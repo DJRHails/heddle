@@ -32,14 +32,14 @@ function stubFetch(...replies: Response[]): Array<Record<string, unknown>> {
   return bodies;
 }
 
-const anthropicReply = (input: unknown) =>
+const anthropicReply = (answer: unknown) =>
   json({
     id: "msg_1",
     type: "message",
     role: "assistant",
-    model: "claude-haiku-4-5-20251001",
-    content: [{ type: "tool_use", id: "toolu_1", name: "structured_output", input }],
-    stop_reason: "tool_use",
+    model: "claude-opus-5-5",
+    content: [{ type: "text", text: JSON.stringify(answer) }],
+    stop_reason: "end_turn",
     usage: { input_tokens: 50, output_tokens: 5, cache_read_input_tokens: 10 },
   });
 
@@ -56,11 +56,11 @@ const chatReply = (message: Record<string, unknown>, usage: Record<string, unkno
 describe("aiSdkBackend", () => {
   afterEach(() => vi.unstubAllGlobals());
 
-  it("Anthropic: forces the tool, feeds back schema errors, meters every request", async () => {
+  it("Anthropic: native structured output with no forced tool, schema errors fed back", async () => {
     const bodies = stubFetch(anthropicReply({ wrong: true }), anthropicReply({ score: 3 }));
     const backend = aiSdkBackend({
       provider: createAnthropic({ apiKey: "k" }),
-      defaultModel: "claude-haiku-4-5",
+      defaultModel: "claude-opus-5-5", // rejects a forced tool_choice with a 400
     });
     const seen: Usage[] = [];
     const meter = (usage: Usage) => seen.push(usage);
@@ -68,12 +68,13 @@ describe("aiSdkBackend", () => {
 
     expect(payload).toEqual({ score: 3 });
     expect(bodies[0]).toMatchObject({
-      model: "claude-haiku-4-5",
-      tool_choice: { type: "tool", name: "structured_output" },
+      model: "claude-opus-5-5",
+      output_config: { format: { type: "json_schema", schema: SCORE_SCHEMA } },
     });
+    expect(bodies[0]).not.toHaveProperty("tool_choice");
     expect(JSON.stringify(bodies[1]?.messages)).toContain("did not match the schema");
     const one = {
-      model: "claude-haiku-4-5-20251001",
+      model: "claude-opus-5-5",
       provider: "anthropic",
       inputTokens: 50,
       outputTokens: 5,
@@ -118,18 +119,34 @@ describe("aiSdkBackend", () => {
     ]);
   });
 
-  it("runs under the determinism guards, where the provider mints a tool-call id", async () => {
-    const toolCall = {
-      type: "function",
-      function: { name: "structured_output", arguments: '{"score":4}' },
-    };
+  it("json_object mode (no native schema): the schema rides in the prompt, fences tolerated", async () => {
     const usage = { prompt_tokens: 5, completion_tokens: 2 };
-    stubFetch(chatReply({ content: null, tool_calls: [toolCall] }, usage));
+    const bodies = stubFetch(chatReply({ content: '```json\n{"score":4}\n```' }, usage));
     const provider = createOpenAICompatible({ name: "local", baseURL: "http://localhost:1/v1" });
     const backend = aiSdkBackend({ provider, defaultModel: "m" });
 
+    // Through run(), so the provider's request path executes under the determinism guards.
     const result = await run(async (w) => w.agent("p", { schema: SCORE_SCHEMA }), { backend });
     expect(result).toEqual({ score: 4 });
+    expect(bodies[0]).toMatchObject({ response_format: { type: "json_object" } });
+    expect(bodies[0]).not.toHaveProperty("tool_choice");
+    expect(JSON.stringify(bodies[0]?.messages)).toContain('\\"score\\"');
+  });
+
+  it("json_schema mode where the provider declares structured outputs", async () => {
+    const usage = { prompt_tokens: 5, completion_tokens: 2 };
+    const bodies = stubFetch(chatReply({ content: '{"score":5}' }, usage));
+    const provider = createOpenAICompatible({
+      name: "local",
+      baseURL: "http://localhost:1/v1",
+      supportsStructuredOutputs: true,
+    });
+    const backend = aiSdkBackend({ provider, defaultModel: "m" });
+
+    await expect(backend({ prompt: "p", schema: SCORE_SCHEMA })).resolves.toEqual({ score: 5 });
+    expect(bodies[0]).toMatchObject({
+      response_format: { type: "json_schema", json_schema: { schema: SCORE_SCHEMA } },
+    });
   });
 
   it("does not retry a 400, and throws so agent() records the failure", async () => {
