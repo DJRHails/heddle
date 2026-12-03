@@ -9,7 +9,7 @@
  *
  * A judge is a plain async function ({state, questions, signal}) -> {model, answers, usage},
  * with a `model` property naming the model for the journal key. Transport failures retry with
- * backoff (shared with the Anthropic backend); after the bound the call throws, which judge()
+ * backoff (shared with the AI SDK backend); after the bound the call throws, which judge()
  * journals and propagates — a decision that cannot be obtained is an error, not a null.
  */
 

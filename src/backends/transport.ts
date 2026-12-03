@@ -1,8 +1,8 @@
 /**
- * The one HTTP helper both remote backends share: POST a JSON body, parse a JSON reply, and
- * retry transient failures (429/5xx/529 and network errors) with exponential backoff, bounded
- * by MAX_TRANSPORT_RETRIES. Abort is honoured mid-sleep as well as mid-request. After the bound
- * the call throws with the status and the start of the body, which agent()/judge() journal.
+ * Transient-failure retries for every remote seam: exponential backoff, bounded by
+ * MAX_TRANSPORT_RETRIES, with abort honoured mid-sleep as well as mid-request. After the bound
+ * the last error propagates, which agent()/judge() journal. `postJson` (the Jev judge) and the
+ * AI SDK backend share the loop; each says which of its errors are transient.
  */
 
 const RETRIABLE_STATUS = new Set([429, 500, 502, 503, 504, 529]);
@@ -24,39 +24,63 @@ function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
   });
 }
 
+function isAbort(error: unknown): boolean {
+  return error instanceof Error && error.name === "AbortError";
+}
+
+/** Run `attempt`, retrying while `isTransient` says its error is worth another try. */
+export async function withRetries<T>(
+  attempt: () => Promise<T>,
+  isTransient: (error: unknown) => boolean,
+  signal: AbortSignal | undefined,
+): Promise<T> {
+  for (let tries = 0; ; tries += 1) {
+    try {
+      return await attempt();
+    } catch (error) {
+      if (isAbort(error) || !isTransient(error) || tries >= MAX_TRANSPORT_RETRIES) throw error;
+      await sleep(500 * 2 ** tries, signal);
+    }
+  }
+}
+
+/** A non-2xx reply, with the status and the start of the body for the journal. */
+class HttpError extends Error {
+  readonly transient: boolean;
+
+  constructor(label: string, status: number, detail: string) {
+    super(`${label} ${status}: ${detail}`);
+    this.transient = RETRIABLE_STATUS.has(status);
+  }
+}
+
 export interface JsonRequest {
   /** Sent verbatim; content-type is added. */
   headers: Record<string, string>;
   /** JSON-serialised. */
   body: unknown;
   signal?: AbortSignal;
-  /** Names the service in error messages, e.g. "anthropic". */
+  /** Names the service in error messages, e.g. "jev". */
   label: string;
 }
 
-/** POST `body` as JSON and parse the reply as `Reply` — the shape the service documents. */
-export async function postJson<Reply>(url: string, request: JsonRequest): Promise<Reply> {
+/**
+ * POST `body` as JSON and parse the reply as `Reply` — the shape the service documents.
+ * Network errors and 429/5xx/529 are transient.
+ */
+export function postJson<Reply>(url: string, request: JsonRequest): Promise<Reply> {
   const { headers, body, signal, label } = request;
-  for (let attempt = 0; ; attempt += 1) {
-    let response: Response;
-    try {
-      response = await fetch(url, {
-        method: "POST",
-        signal,
-        headers: { "content-type": "application/json", ...headers },
-        body: JSON.stringify(body),
-      });
-    } catch (error) {
-      const aborted = error instanceof Error && error.name === "AbortError";
-      if (aborted || attempt >= MAX_TRANSPORT_RETRIES) throw error;
-      await sleep(500 * 2 ** attempt, signal);
-      continue;
-    }
+  const attempt = async (): Promise<Reply> => {
+    const response = await fetch(url, {
+      method: "POST",
+      signal,
+      headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
     if (response.ok) return (await response.json()) as Reply;
-    const detail = (await response.text()).slice(0, 300);
-    if (!RETRIABLE_STATUS.has(response.status) || attempt >= MAX_TRANSPORT_RETRIES) {
-      throw new Error(`${label} ${response.status}: ${detail}`);
-    }
-    await sleep(500 * 2 ** attempt, signal);
-  }
+    throw new HttpError(label, response.status, (await response.text()).slice(0, 300));
+  };
+  const isTransient = (error: unknown) =>
+    error instanceof HttpError ? error.transient : !(error instanceof SyntaxError);
+  return withRetries(attempt, isTransient, signal);
 }

@@ -1,0 +1,221 @@
+/**
+ * The model backend: any provider that implements the AI SDK's language-model specification
+ * (`@ai-sdk/provider`, v4) — Anthropic, OpenAI, Google, OpenRouter, any OpenAI-compatible
+ * server, Ollama, and the rest of the AI SDK provider ecosystem.
+ *
+ * heddle drives the specification's low-level `doGenerate` directly, not the AI SDK's
+ * `generateText`: one request in, one reply out, so retries, schema validation and metering
+ * stay heddle's and every provider request is metered once.
+ *
+ * Without a schema, the agent's final text is the return value — and the system prompt says so
+ * explicitly, or the model answers "Done." instead of data. With a schema, the call asks for
+ * the specification's JSON response format and each provider picks its own mechanism:
+ * Anthropic's native `output_config.format` (its adapter falls back to a forced tool only on
+ * models that support neither), OpenAI's `json_schema`, or plain `json_object` mode. No forced
+ * `tool_choice`, which Opus 5.5 and Sonnet 5.5 reject. The reply is parsed and validated here
+ * (ajv) and a shape mismatch retries the model with the validation errors appended, bounded by
+ * MAX_SCHEMA_RETRIES. Transient failures (the provider's retryable
+ * APICallErrors: 408/409/429/5xx and network errors) retry with backoff, also bounded; after
+ * the bounds the call throws, which agent() records and resolves to null.
+ */
+
+import {
+  APICallError,
+  type JSONSchema7,
+  type LanguageModelV4,
+  type LanguageModelV4CallOptions,
+  type LanguageModelV4Content,
+  type LanguageModelV4GenerateResult,
+  type LanguageModelV4Message,
+  type ProviderV4,
+} from "@ai-sdk/provider";
+
+import { MAX_SCHEMA_RETRIES, schemaErrors } from "../schema.ts";
+import type { Backend, JsonSchema, Meter, Usage } from "../types.ts";
+import { withRetries } from "./transport.ts";
+
+const RETURN_VALUE_CONTRACT =
+  "Your final message text is returned verbatim to a program as its data — output only the" +
+  " answer itself, with no preamble, no meta-commentary, and no markdown fences unless the" +
+  " answer is code.";
+
+const SCHEMA_NAME = "structured_output";
+
+export interface AiSdkConfig {
+  /**
+   * Resolves the model id an `agent` call names (or `defaultModel`) to a language model: an
+   * AI SDK provider (`createAnthropic({apiKey})`, `createOpenAICompatible({...})`), or a
+   * registry over several (`createProviderRegistry` from `ai`, ids like "anthropic:…").
+   */
+  provider: Pick<ProviderV4, "languageModel">;
+  /** Model id used when a call names none. */
+  defaultModel: string;
+}
+
+function isTransient(error: unknown): boolean {
+  return APICallError.isInstance(error) && error.isRetryable;
+}
+
+/** A provider's cost receipt, when its raw usage carries one (OpenRouter's `usage.cost`). */
+function receipt(raw: unknown, provider: string): Usage["cost"] | undefined {
+  const usd = (raw as { cost?: unknown } | undefined)?.cost;
+  if (typeof usd !== "number" || !Number.isFinite(usd) || usd < 0) return undefined;
+  return { usd, source: "provider", basis: `${provider} usage.cost` };
+}
+
+/** The provider's own usage report, in heddle's shape. */
+function toUsage(model: LanguageModelV4, reply: LanguageModelV4GenerateResult): Usage {
+  const { inputTokens, outputTokens, raw } = reply.usage;
+  const cacheReadTokens = inputTokens.cacheRead ?? 0;
+  const cacheWriteTokens = inputTokens.cacheWrite ?? 0;
+  const cached = cacheReadTokens + cacheWriteTokens;
+  const uncached = inputTokens.noCache ?? Math.max(0, (inputTokens.total ?? 0) - cached);
+  // "anthropic.messages" -> "anthropic": the specification names provider and API together.
+  const provider = model.provider.split(".")[0] ?? model.provider;
+  const cost = receipt(raw, provider);
+  return {
+    model: reply.response?.modelId ?? model.modelId,
+    provider,
+    inputTokens: uncached,
+    outputTokens: outputTokens.total ?? 0,
+    cacheReadTokens,
+    cacheWriteTokens,
+    ...(reply.response?.id ? { requestId: reply.response.id } : {}),
+    ...(cost ? { cost } : {}),
+  };
+}
+
+/** What every request of one backend call shares: the model, the abort, and the meter. */
+interface Connection {
+  model: LanguageModelV4;
+  signal: AbortSignal | undefined;
+  meter: Meter | undefined;
+}
+
+/** One provider request, retried while transient, and metered whether or not it is used. */
+async function generate(
+  options: Omit<LanguageModelV4CallOptions, "abortSignal">,
+  { model, signal, meter }: Connection,
+): Promise<LanguageModelV4GenerateResult> {
+  const reply = await withRetries(
+    () => Promise.resolve(model.doGenerate({ ...options, abortSignal: signal })),
+    isTransient,
+    signal,
+  );
+  meter?.(toUsage(model, reply));
+  return reply;
+}
+
+function textOf(content: LanguageModelV4Content[]): string {
+  return content
+    .flatMap((part) => (part.type === "text" ? [part.text] : []))
+    .join("\n")
+    .trim();
+}
+
+function userText(text: string): LanguageModelV4Message {
+  return { role: "user", content: [{ type: "text", text }] };
+}
+
+function resolveModel(provider: AiSdkConfig["provider"], modelId: string): LanguageModelV4 {
+  const model = provider.languageModel(modelId);
+  if (model.specificationVersion !== "v4") {
+    throw new TypeError(
+      `aiSdkBackend: model "${modelId}" implements specification` +
+        ` ${String(model.specificationVersion)}, expected v4 — upgrade the provider package`,
+    );
+  }
+  return model;
+}
+
+export function aiSdkBackend({ provider, defaultModel }: AiSdkConfig): Backend {
+  if (typeof provider?.languageModel !== "function") {
+    throw new TypeError("aiSdkBackend({provider}): provider must have languageModel(modelId)");
+  }
+  if (!defaultModel) throw new TypeError("aiSdkBackend({defaultModel}): defaultModel is required");
+
+  return async function backend({ prompt, system, schema, model, maxTokens, signal, meter }) {
+    const connection = { model: resolveModel(provider, model ?? defaultModel), signal, meter };
+    const budget = maxTokens ?? 2048;
+    if (!schema) {
+      const contract = system ? `${system}\n\n${RETURN_VALUE_CONTRACT}` : RETURN_VALUE_CONTRACT;
+      const reply = await generate(
+        {
+          prompt: [{ role: "system", content: contract }, userText(prompt)],
+          maxOutputTokens: budget,
+        },
+        connection,
+      );
+      return textOf(reply.content);
+    }
+    return structured({ prompt, system, schema, budget, connection });
+  };
+}
+
+/** A whole-reply markdown fence, which models in plain JSON mode sometimes add anyway. */
+const JSON_FENCE = /^```(?:json)?\s*\n(?<body>[\s\S]*?)\n?```$/i;
+
+/** Parse the reply's JSON; unparseable text is a schema failure, not a crash. */
+function parseReply(reply: LanguageModelV4GenerateResult): { payload?: unknown; error?: string } {
+  const text = (reply.structuredOutputText ?? textOf(reply.content)).trim();
+  if (!text) return { error: "the reply was empty" };
+  try {
+    return { payload: JSON.parse(JSON_FENCE.exec(text)?.groups?.body ?? text) };
+  } catch {
+    return { error: "the reply was not valid JSON" };
+  }
+}
+
+/**
+ * The system prompt for a schema call. The schema rides in the prompt as well as in
+ * `responseFormat`, because a provider without native structured outputs (an OpenAI-compatible
+ * server in `json_object` mode) drops the schema and keeps only "answer in JSON".
+ */
+function schemaSystem(system: string | undefined, schema: JsonSchema): string {
+  const contract =
+    "Answer with a single JSON value that conforms to this JSON Schema, and nothing else — no" +
+    ` prose, no markdown fences:\n${JSON.stringify(schema)}`;
+  return system ? `${system}\n\n${contract}` : contract;
+}
+
+async function structured({
+  prompt,
+  system,
+  schema,
+  budget,
+  connection,
+}: {
+  prompt: string;
+  system: string | undefined;
+  schema: JsonSchema;
+  budget: number;
+  connection: Connection;
+}): Promise<unknown> {
+  const responseFormat = {
+    type: "json" as const,
+    schema: schema as JSONSchema7,
+    name: SCHEMA_NAME,
+    description: "The answer, as structured data matching the schema exactly.",
+  };
+  const messages: LanguageModelV4Message[] = [
+    { role: "system", content: schemaSystem(system, schema) },
+    userText(prompt),
+  ];
+  for (let attempt = 0; ; attempt += 1) {
+    const reply = await generate(
+      { prompt: messages, maxOutputTokens: budget, responseFormat },
+      connection,
+    );
+    const parsed = parseReply(reply);
+    const errors = parsed.error ?? schemaErrors(schema, parsed.payload);
+    if (!errors) return parsed.payload;
+    if (attempt >= MAX_SCHEMA_RETRIES) {
+      throw new Error(`structured output failed schema after ${attempt + 1} attempts: ${errors}`);
+    }
+    const said = textOf(reply.content) || "(no answer)";
+    messages.push(
+      { role: "assistant", content: [{ type: "text", text: said }] },
+      userText(`Your answer did not match the schema: ${errors}. Answer again with conforming JSON.`),
+    );
+  }
+}

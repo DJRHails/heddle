@@ -10,9 +10,9 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
-    "./backends/anthropic": {
-      "types": "./dist/backends/anthropic.d.ts",
-      "default": "./dist/backends/anthropic.js"
+    "./backends/ai-sdk": {
+      "types": "./dist/backends/ai-sdk.d.ts",
+      "default": "./dist/backends/ai-sdk.js"
     },
     "./judges/jev": {
       "types": "./dist/judges/jev.d.ts",
@@ -38,12 +38,16 @@
     "node": ">=22.18"
   },
   "dependencies": {
+    "@ai-sdk/provider": "4.0.40",
     "ajv": "8.20.0"
   },
   "devDependencies": {
+    "@ai-sdk/anthropic": "4.0.113",
+    "@ai-sdk/openai-compatible": "3.0.98",
     "@types/node": "22.20.4",
     "oxlint": "1.85.0",
     "typescript": "7.0.2",
-    "vitest": "4.1.11"
+    "vitest": "4.1.12",
+    "zod": "4.6.7"
   }
 }
