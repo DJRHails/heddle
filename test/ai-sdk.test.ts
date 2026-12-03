@@ -149,6 +149,32 @@ describe("aiSdkBackend", () => {
     });
   });
 
+  it("fails a reply cut off by maxTokens at once, in schema and text mode", async () => {
+    const truncated = () =>
+      json({
+        id: "gen-2",
+        object: "chat.completion",
+        created: 1_700_000_000,
+        model: "m",
+        choices: [
+          {
+            index: 0,
+            message: { role: "assistant", content: null, reasoning_content: "thinking…" },
+            finish_reason: "length",
+          },
+        ],
+        usage: { prompt_tokens: 5, completion_tokens: 64 },
+      });
+    const bodies = stubFetch(truncated(), truncated());
+    const provider = createOpenAICompatible({ name: "local", baseURL: "http://localhost:1/v1" });
+    const backend = aiSdkBackend({ provider, defaultModel: "m" });
+
+    const schemaCall = backend({ prompt: "p", schema: SCORE_SCHEMA, maxTokens: 64 });
+    await expect(schemaCall).rejects.toThrow(/hit maxTokens \(64\)/);
+    await expect(backend({ prompt: "p", maxTokens: 64 })).rejects.toThrow(/hit maxTokens/);
+    expect(bodies).toHaveLength(2); // one request each: no schema retries on a cut-off reply
+  });
+
   it("does not retry a 400, and throws so agent() records the failure", async () => {
     const bodies = stubFetch(json({ error: { message: "bad request" } }, 400));
     const provider = createOpenAICompatible({ name: "local", baseURL: "http://localhost:1/v1" });
