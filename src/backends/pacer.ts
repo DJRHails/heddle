@@ -53,6 +53,8 @@ export interface PacedRequest<Reply> {
   /** The reply's size, so a stage of longer replies does not read as a slower provider. */
   work: (reply: Reply) => number;
   signal: AbortSignal | undefined;
+  /** Go before the requests already queued. */
+  ahead?: boolean;
 }
 
 /** Successes measured together: as many as the limit when the round began, 5x that in a hold. */
@@ -104,7 +106,8 @@ export class Pacer {
   #round: Round;
   #inFlight = 0;
   // Sets, not arrays: first-in-first-out, and an aborted request leaves in constant time.
-  readonly #rejected = new Set<() => void>();
+  /** Go before `#waiting`: rejected requests, and those sent `ahead`. */
+  readonly #ahead = new Set<() => void>();
   readonly #waiting = new Set<() => void>();
   #lastCut = Number.NEGATIVE_INFINITY;
   #cutsSinceSuccess = 0;
@@ -131,11 +134,11 @@ export class Pacer {
 
   /** Send one request when there is room, retrying it as its failures allow. */
   async send<Reply>(request: PacedRequest<Reply>): Promise<Reply> {
-    const { attempt, failureOf, work, signal } = request;
+    const { attempt, failureOf, work, signal, ahead = false } = request;
     let retries = 0;
     let throttledSince: number | undefined;
     for (;;) {
-      await this.#admit(signal, throttledSince !== undefined);
+      await this.#admit(signal, ahead || throttledSince !== undefined);
       const started = performance.now();
       const inFlight = this.#inFlight;
       try {
@@ -165,10 +168,10 @@ export class Pacer {
     }
   }
 
-  #admit(signal: AbortSignal | undefined, wasRejected: boolean): Promise<void> {
+  #admit(signal: AbortSignal | undefined, ahead: boolean): Promise<void> {
     return new Promise((resolveAdmit, rejectAdmit) => {
       if (signal?.aborted) return rejectAdmit(abortReason(signal));
-      const queue = wasRejected ? this.#rejected : this.#waiting;
+      const queue = ahead ? this.#ahead : this.#waiting;
       const onAbort = () => {
         queue.delete(enter);
         rejectAdmit(abortReason(signal));
@@ -184,12 +187,12 @@ export class Pacer {
   }
 
   #admitWaiting(): void {
-    if (this.#rejected.size + this.#waiting.size === 0) return;
+    if (this.#ahead.size + this.#waiting.size === 0) return;
     const pauseMs = this.#pausedUntil - performance.now();
     if (pauseMs > 0) return this.#wakeIn(pauseMs);
     const room = this.#room(-pauseMs);
     if (room < this.limit) this.#wakeIn(this.#typicalMs / this.limit);
-    for (const queue of [this.#rejected, this.#waiting]) {
+    for (const queue of [this.#ahead, this.#waiting]) {
       for (const enter of queue) {
         if (this.#inFlight >= room) return;
         queue.delete(enter);
@@ -225,7 +228,7 @@ export class Pacer {
     this.#typicalMs += (now - started - this.#typicalMs) * (this.#typicalMs === 0 ? 1 : 0.1);
     this.#lastSuccess = now;
     if (started > this.#lastCut) this.#cutsSinceSuccess = 0;
-    if (this.#rejected.size + this.#waiting.size === 0) return;
+    if (this.#ahead.size + this.#waiting.size === 0) return;
     this.#round.successes += 1;
     this.#round.inFlight += inFlight;
     this.#round.work += work;

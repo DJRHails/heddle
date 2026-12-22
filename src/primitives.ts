@@ -2,7 +2,7 @@
  * The primitives, bound to one run's scheduler.
  *
  * Generation:
- * - agent(prompt, opts) -> Promise<any>: one subagent call. Resolves the backend's result
+ * - agent(prompt, opts) -> Promise<any>: one subagent call, over opts.prefix when it is given. Resolves the backend's result
  *   (structured object when opts.schema is set, final text otherwise), or null on terminal
  *   failure after the backend's bounded retries — a dead agent never kills a fan-out. Cached
  *   calls (same prompt + semantic opts, same occurrence) replay from the journal.
@@ -230,11 +230,15 @@ export function makeApi<Args>({
     }
   }
 
-  function agent(prompt: string, opts: AgentOptions = {}): Promise<unknown> {
+  function agent(prompt: string, { prefix, ...opts }: AgentOptions = {}): Promise<unknown> {
     if (typeof prompt !== "string" || !prompt.trim()) {
       throw new TypeError("agent(prompt, opts): prompt must be a non-empty string");
     }
-    return agentCall(prompt, opts, undefined);
+    if (prefix === undefined) return agentCall(prompt, opts, undefined);
+    if (typeof prefix !== "string" || !prefix.trim()) {
+      throw new TypeError("agent(prompt, {prefix}): prefix must be a non-empty string when given");
+    }
+    return agentCall(`${prefix}\n\n${prompt}`, opts, undefined, prefix);
   }
 
   /** One agent call, journaled with the context file it belongs to when it is a step. */
@@ -242,6 +246,7 @@ export function makeApi<Args>({
     prompt: string,
     opts: AgentOptions,
     context: string | undefined,
+    sharedPrefix?: string,
   ): Promise<unknown> {
     const record: JournalRecord = {
       kind: "agent",
@@ -251,7 +256,7 @@ export function makeApi<Args>({
     };
     try {
       return await settle(callKey(prompt, opts), record, (meter, own) =>
-        backend({ ...opts, prompt, signal: own, meter }),
+        backend({ ...opts, prompt, sharedPrefix, signal: own, meter }),
       );
     } catch (error) {
       if (isFatal(error)) throw error;
