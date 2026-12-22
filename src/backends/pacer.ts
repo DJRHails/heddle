@@ -1,6 +1,7 @@
 /**
  * The pacer: how many requests one provider gets at once, found by asking for more until it
- * objects. Every provider request passes through one, schema re-asks and retries included.
+ * objects. heddle's own backends send every request through one, schema re-asks and retries
+ * included; for any other backend or judge a whole call is the request (paced.ts).
  *
  * - Climb: start near what worked last time (else 8) and add one per success, which doubles the
  *   limit each round trip.
@@ -16,6 +17,8 @@
  * The limit grows only while requests are waiting for it; a quiet run teaches nothing.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
+
 import {
   abortReason,
   errorMessage,
@@ -27,6 +30,8 @@ import {
 import { saveLimit, startingLimit } from "./saved-limits.ts";
 
 export const MAX_TRANSPORT_RETRIES = 3;
+/** A request's fixed cost, in output tokens: a rough figure, so short replies still count. */
+export const REQUEST_OVERHEAD_TOKENS = 100;
 
 const COLD_START = 8;
 const FIRST_CUT = 0.7; // the climb overshoots by up to a doubling
@@ -55,6 +60,38 @@ export interface PacedRequest<Reply> {
   signal: AbortSignal | undefined;
   /** Go before the requests already queued. */
   ahead?: boolean;
+}
+
+/** A request's place among those in flight. */
+class Slot {
+  #held = true;
+  readonly #onRelease: () => void;
+
+  constructor(onRelease: () => void) {
+    this.#onRelease = onRelease;
+  }
+
+  get held(): boolean {
+    return this.#held;
+  }
+
+  release(): void {
+    if (!this.#held) return;
+    this.#held = false;
+    this.#onRelease();
+  }
+}
+
+/** The slot the running request holds, for a pacer inside it to give back. */
+const enclosingSlot = new AsyncLocalStorage<Slot>();
+
+/**
+ * Give back the place the enclosing request holds in an outer pacer: from here on it waits on
+ * something else that decides when requests go out. The outer pacer then learns nothing from it
+ * and does not retry it.
+ */
+export function leaveOuterPacer(): void {
+  enclosingSlot.getStore()?.release();
 }
 
 /** Successes measured together: as many as the limit when the round began, 5x that in a hold. */
@@ -95,7 +132,7 @@ function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
 }
 
 export class Pacer {
-  readonly #lane: string;
+  readonly #lane: string | undefined;
   #limit: number;
   /** Below this the limit grows one per success; above it, 4% a round. Infinite in a climb. */
   #knownGood = Number.POSITIVE_INFINITY;
@@ -120,10 +157,14 @@ export class Pacer {
   /** The last limit written; 0 is also a climb with nothing measured yet, so it is never written. */
   #saved = 0;
 
-  /** @param lane the provider and model, naming the saved limit this starts from and updates. */
-  constructor(lane: string) {
+  /**
+   * @param lane the provider and model, naming the saved limit this starts from and updates;
+   *   without one it starts cold and saves nothing.
+   */
+  constructor(lane: string | undefined) {
     this.#lane = lane;
-    this.#limit = Math.max(COLD_START, startingLimit(lane) ?? COLD_START);
+    const saved = lane === undefined ? undefined : startingLimit(lane);
+    this.#limit = Math.max(COLD_START, saved ?? COLD_START);
     this.#round = this.#newRound();
   }
 
@@ -135,18 +176,23 @@ export class Pacer {
   /** Send one request when there is room, retrying it as its failures allow. */
   async send<Reply>(request: PacedRequest<Reply>): Promise<Reply> {
     const { attempt, failureOf, work, signal, ahead = false } = request;
+    leaveOuterPacer();
     let retries = 0;
     let throttledSince: number | undefined;
     for (;;) {
       await this.#admit(signal, ahead || throttledSince !== undefined);
       const started = performance.now();
       const inFlight = this.#inFlight;
+      const slot = new Slot(() => {
+        this.#inFlight -= 1;
+        this.#admitWaiting();
+      });
       try {
-        const reply = await attempt();
-        this.#succeeded(started, inFlight, work(reply));
+        const reply = await enclosingSlot.run(slot, attempt);
+        if (slot.held) this.#succeeded(started, inFlight, work(reply));
         return reply;
       } catch (error) {
-        if (isAbortError(error) || signal?.aborted) throw error;
+        if (!slot.held || isAbortError(error) || signal?.aborted) throw error;
         const failure = failureOf(error);
         if (failure.kind === "permanent") throw error;
         if (failure.kind === "out-of-credit") {
@@ -160,8 +206,7 @@ export class Pacer {
         }
         if (retries >= MAX_TRANSPORT_RETRIES) throw error;
       } finally {
-        this.#inFlight -= 1;
-        this.#admitWaiting();
+        slot.release();
       }
       await sleep(backoffMs(retries), signal);
       retries += 1;
@@ -299,13 +344,14 @@ export class Pacer {
   #giveUpIfStuck(since: number, retryAfterMs: number | undefined, cause: unknown): void {
     const minutes = (ms: number) => `${Math.round(ms / 60_000)} minutes`;
     const waited = performance.now() - since;
+    const who = this.#lane ?? "the provider";
     if (retryAfterMs !== undefined && retryAfterMs > THROTTLE_PATIENCE_MS) {
-      const message = `${this.#lane} asks to wait ${minutes(retryAfterMs)}: ${errorMessage(cause)}`;
+      const message = `${who} asks to wait ${minutes(retryAfterMs)}: ${errorMessage(cause)}`;
       throw runEndingError(THROTTLED_ERROR, message, cause);
     }
     if (waited <= THROTTLE_PATIENCE_MS) return;
     if (this.#lastSuccess >= since) throw cause;
-    const message = `${this.#lane} rejected every request for ${minutes(waited)}`;
+    const message = `${who} rejected every request for ${minutes(waited)}`;
     throw runEndingError(THROTTLED_ERROR, `${message}: ${errorMessage(cause)}`, cause);
   }
 
@@ -315,6 +361,7 @@ export class Pacer {
   }
 
   #save(): void {
+    if (this.#lane === undefined) return;
     // Not `#limit` itself: a climb has not yet shown its latest reach is any use, and an outage
     // drives the limit to 1, which is not worth remembering.
     const climbing = this.#knownGood === Number.POSITIVE_INFINITY;

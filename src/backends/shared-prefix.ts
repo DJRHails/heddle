@@ -11,6 +11,8 @@
 
 import { createHash } from "node:crypto";
 
+import { leaveOuterPacer } from "./pacer.ts";
+
 /** About 1,024 tokens, the least that most providers cache; below it, waiting buys nothing. */
 const MIN_CACHEABLE_CHARS = 4000;
 
@@ -33,6 +35,7 @@ export class SharedPrefixes {
     const key = `${model} ${digest}`;
     const first = this.#firstRequests.get(key);
     if (first) {
+      leaveOuterPacer(); // or the questions waiting here would hold up every other call
       await first;
       return request({ ahead: true, headers });
     }

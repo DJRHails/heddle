@@ -33,7 +33,7 @@ import {
 
 import { MAX_SCHEMA_RETRIES, schemaErrors } from "../schema.ts";
 import type { Backend, JsonSchema, Meter, Usage } from "../types.ts";
-import { type Failure, Pacer } from "./pacer.ts";
+import { type Failure, Pacer, REQUEST_OVERHEAD_TOKENS } from "./pacer.ts";
 import { SharedPrefixes } from "./shared-prefix.ts";
 import { classifyHttp } from "./transport.ts";
 
@@ -54,9 +54,6 @@ export interface AiSdkConfig {
   /** Model id used when a call names none. */
   defaultModel: string;
 }
-
-/** A request's fixed cost, in output tokens: a rough figure, so short replies still count. */
-const REQUEST_OVERHEAD_TOKENS = 100;
 
 function failureOf(error: unknown): Failure {
   if (!APICallError.isInstance(error)) return { kind: "permanent" };
@@ -189,7 +186,7 @@ export function aiSdkBackend({ provider, defaultModel }: AiSdkConfig): Backend {
     return pacer;
   }
 
-  const backend: Backend = async (request) => {
+  return async (request) => {
     const { prompt, sharedPrefix, system, schema, maxTokens, signal, meter } = request;
     const model = resolveModel(provider, request.model ?? defaultModel);
     const connection = { model, pacer: pacerFor(model), prefixes, sharedPrefix, signal, meter };
@@ -209,7 +206,6 @@ export function aiSdkBackend({ provider, defaultModel }: AiSdkConfig): Backend {
     }
     return structured({ prompt, system, schema, budget, connection });
   };
-  return Object.assign(backend, { paced: true });
 }
 
 /**

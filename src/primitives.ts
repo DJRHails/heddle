@@ -26,11 +26,13 @@
  *   routes on the score, and there is no score that means "the call failed".
  *
  * Every model call — agent or judge — shares one scheduler: the journal (replay), the abort race,
- * and the limits a run was given (calls, spend, calls in flight). An abort, a limit reached or a
- * provider that has stopped serving ends the whole run: it propagates through everything and
- * stops the calls still queued, because none of them may read as a null finding.
+ * the pacing (backends/paced.ts) and any limits the run was given (calls, spend, calls in
+ * flight). An abort, a limit reached or a provider that has stopped serving ends the whole run: it
+ * propagates through everything and stops the calls still queued, because none of them may read as
+ * a null finding.
  */
 
+import { paced } from "./backends/paced.ts";
 import { makeContexts } from "./contexts.ts";
 import { makeDecisions } from "./decisions.ts";
 import { exemptFromGuards, realClock } from "./determinism.ts";
@@ -87,6 +89,8 @@ export function makeApi<Args>({
   args,
   onCall,
 }: SchedulerOptions<Args>): Workflow<Args> {
+  const write = paced(backend);
+  const decide = paced(judge, judge.model);
   const signal = callerSignal ? AbortSignal.any([callerSignal, stop.signal]) : stop.signal;
   let inFlight = 0;
   let launched = 0;
@@ -256,7 +260,7 @@ export function makeApi<Args>({
     };
     try {
       return await settle(callKey(prompt, opts), record, (meter, own) =>
-        backend({ ...opts, prompt, sharedPrefix, signal: own, meter }),
+        write({ ...opts, prompt, sharedPrefix, signal: own, meter }),
       );
     } catch (error) {
       if (isFatal(error)) throw error;
@@ -274,7 +278,7 @@ export function makeApi<Args>({
     const record: JournalRecord = { kind: "judge", state, questions, model: judge.model ?? null };
     const key = judgeKey(state, questions, judge.model);
     const response = (await settle(key, record, (meter, own) =>
-      judge({ state, questions, signal: own, meter }),
+      decide({ state, questions, signal: own, meter }),
     )) as { answers?: Record<string, { type?: string }> } | null | undefined;
     for (const [id, question] of Object.entries(questions)) {
       if (response?.answers?.[id]?.type === question.type) continue;

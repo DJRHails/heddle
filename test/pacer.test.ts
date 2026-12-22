@@ -135,6 +135,22 @@ describe("finding the limit", () => {
   });
 });
 
+describe("a request that goes through a pacer of its own", () => {
+  it("is not sent again by the outer one once the inner one gives up", async () => {
+    const attempt = vi.fn(async () => {
+      throw new Rejection({ kind: "permanent" });
+    });
+    const outer = new Pacer("outer").send({
+      attempt: () => send(new Pacer("inner"), attempt),
+      failureOf: () => ({ kind: "throttled" }),
+      work: () => 1,
+      signal: undefined,
+    });
+    await expect(outer).rejects.toThrow("permanent");
+    expect(attempt).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("a request that fails", () => {
   it("is sent again after being throttled, more often than it has retries", async () => {
     let attempts = 0;

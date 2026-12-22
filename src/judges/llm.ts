@@ -14,6 +14,7 @@
  * mode); this is the TypeScript equivalent over a heddle backend.
  */
 
+import { paced } from "../backends/paced.ts";
 import type {
   Answer,
   Backend,
@@ -138,6 +139,7 @@ export function llmJudge(backend: Backend, { model, maxTokens = 1024 }: LlmJudge
     throw new TypeError("llmJudge(backend): backend must be a heddle backend function");
   }
   const judgeModel = model ? `llm:${model}` : "llm";
+  const write = paced(backend); // the pacer `agent` uses for it: one provider, one limit
 
   async function judge({ state, questions, signal, meter }: JudgeRequest): Promise<JudgeResponse> {
     const entries = Object.entries(questions);
@@ -148,7 +150,7 @@ export function llmJudge(backend: Backend, { model, maxTokens = 1024 }: LlmJudge
       required: entries.map(([id]) => id),
       additionalProperties: false,
     };
-    const payload = await backend({
+    const payload = await write({
       prompt: JSON.stringify({ STATE: state, QUESTIONS: questions }, null, 2),
       system: SYSTEM_PROMPT,
       schema,
@@ -165,5 +167,5 @@ export function llmJudge(backend: Backend, { model, maxTokens = 1024 }: LlmJudge
     );
     return { model: judgeModel, answers };
   }
-  return Object.assign(judge, { model: judgeModel, paced: backend.paced });
+  return Object.assign(judge, { model: judgeModel });
 }
