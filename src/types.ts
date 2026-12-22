@@ -55,7 +55,11 @@ export interface BackendRequest extends AgentOptions {
  * A backend writes. It resolves the final text, or the schema-conforming payload when a schema
  * was given, and throws after its own bounded retries — `agent()` turns that into `null`.
  */
-export type Backend = (request: BackendRequest) => Promise<unknown>;
+export interface Backend {
+  (request: BackendRequest): Promise<unknown>;
+  /** It limits its own requests in flight (heddle's do), so `run()` need not cap its calls. */
+  paced?: boolean;
+}
 
 /** Jev accepts a plain question, or structured instructions carrying data beside it. */
 export type Instructions = string | Record<string, unknown> | unknown[];
@@ -135,6 +139,8 @@ export interface JudgeResponse {
 export interface Judge {
   (request: JudgeRequest): Promise<JudgeResponse>;
   model?: string;
+  /** As `Backend.paced`. */
+  paced?: boolean;
 }
 
 export type Thunk<T> = () => T | Promise<T>;

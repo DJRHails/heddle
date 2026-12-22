@@ -32,9 +32,18 @@ export interface RunOptions<Args = unknown> {
   resume?: boolean;
   /** Aborts at the next model-call boundary and in-flight requests; the run rejects with AbortError. */
   signal?: AbortSignal;
-  /** Hard cap on model calls, agents and judgments together (default 1000). */
+  /** Ends the run when it makes more live model calls than this, agents and judgments together. */
   maxAgents?: number;
-  /** In-flight model-call cap (default from CPU parallelism). */
+  /**
+   * Ends the run when its live calls have cost this much. Every call must report a cost (an
+   * OpenRouter receipt, or a judge given its rate), or the run fails rather than guess. Calls in
+   * flight when it is reached are cut off, and may still be billed.
+   */
+  maxUsd?: number;
+  /**
+   * The most model calls in flight. Omit it for heddle's own backends and judges: they find what
+   * the provider sustains. Any other backend gets a ceiling from the CPU count, 16 at most.
+   */
   concurrency?: number;
   /** Passed through to the script verbatim as `w.args`. */
   args?: Args;
@@ -47,7 +56,9 @@ export interface RunOptions<Args = unknown> {
   onCall?: (call: CallReport) => void;
 }
 
-function defaultConcurrency(): number {
+/** No ceiling when both seams pace themselves; else a cautious one, as nothing else holds back. */
+function defaultConcurrency(backend: Backend, judge: Judge): number {
+  if (backend.paced && judge.paced) return Number.POSITIVE_INFINITY;
   return Math.max(1, Math.min(16, availableParallelism() - 2));
 }
 
@@ -64,21 +75,28 @@ export async function run(
   script: string | Script<unknown, unknown>,
   options: RunOptions,
 ): Promise<unknown> {
-  const { backend, judge } = options ?? {};
+  const { backend, judge, maxUsd } = options ?? {};
   if (typeof backend !== "function") {
     throw new TypeError("run(script, {backend}): backend is required and must be a function");
   }
   if (judge !== undefined && typeof judge !== "function") {
     throw new TypeError("run(script, {judge}): judge must be a function when given");
   }
+  if (maxUsd !== undefined && !(maxUsd > 0)) {
+    throw new TypeError("run(script, {maxUsd}): maxUsd must be a positive number of dollars");
+  }
+  const decider = judge ?? llmJudge(backend);
+  const stop = new AbortController();
   const journal = new Journal(options.journalPath ?? null, { resume: options.resume ?? false });
   const api = makeApi({
     backend,
-    judge: judge ?? llmJudge(backend),
+    judge: decider,
     journal,
     signal: options.signal,
-    maxAgents: options.maxAgents ?? 1000,
-    concurrency: options.concurrency ?? defaultConcurrency(),
+    stop,
+    maxAgents: options.maxAgents,
+    maxUsd,
+    concurrency: options.concurrency ?? defaultConcurrency(backend, decider),
     args: options.args,
     onCall: options.onCall,
   });
@@ -92,7 +110,10 @@ export async function run(
   }
   const restore = installDeterminismGuards();
   try {
-    return await (entry as Script)(api);
+    const result = await (entry as Script)(api);
+    // A script that caught the error that ended its run still has no complete result.
+    stop.signal.throwIfAborted();
+    return result;
   } finally {
     restore();
   }

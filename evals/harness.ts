@@ -86,7 +86,6 @@ export async function evaluateArm(
       journalPath: options.journalPath,
       resume: options.resume ?? true,
       concurrency: options.concurrency,
-      maxAgents: Number.MAX_SAFE_INTEGER,
       onCall,
     },
   );

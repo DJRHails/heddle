@@ -165,5 +165,5 @@ export function llmJudge(backend: Backend, { model, maxTokens = 1024 }: LlmJudge
     );
     return { model: judgeModel, answers };
   }
-  return Object.assign(judge, { model: judgeModel });
+  return Object.assign(judge, { model: judgeModel, paced: backend.paced });
 }

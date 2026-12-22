@@ -8,11 +8,12 @@
  * by construction). Contract: https://docs.typesafe.ai/api
  *
  * A judge is a plain async function ({state, questions, signal}) -> {model, answers, usage},
- * with a `model` property naming the model for the journal key. Transport failures retry with
- * backoff (shared with the AI SDK backend); after the bound the call throws, which judge()
- * journals and propagates — a decision that cannot be obtained is an error, not a null.
+ * with a `model` property naming the model for the journal key. Requests go through a pacer, as
+ * the AI SDK backend's do; when its retries run out the call throws, which judge() journals and
+ * propagates — a decision that cannot be obtained is an error, not a null.
  */
 
+import { Pacer } from "../backends/pacer.ts";
 import { postJson } from "../backends/transport.ts";
 import type { Judge, JudgeRequest, JudgeResponse, Usage } from "../types.ts";
 
@@ -39,8 +40,12 @@ export function judge({ apiKey, model = "jev-latest", inputUsdPerMillion, stage 
     throw new TypeError("judge: inputUsdPerMillion must be finite and nonnegative");
   }
 
+  let pacer: Pacer | undefined;
+
   async function judge({ state, questions, signal, meter }: JudgeRequest): Promise<JudgeResponse> {
+    pacer ??= new Pacer(`typesafe/${model}`);
     const reply = await postJson<JudgeResponse | null>(API_URL, {
+      pacer,
       headers: { authorization: `Bearer ${apiKey}` },
       body: { model, state, questions },
       signal,
@@ -67,5 +72,5 @@ export function judge({ apiKey, model = "jev-latest", inputUsdPerMillion, stage 
     }
     return reply;
   }
-  return Object.assign(judge, { model });
+  return Object.assign(judge, { model, paced: true });
 }

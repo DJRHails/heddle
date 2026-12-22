@@ -25,22 +25,25 @@
  *   structured output). Unlike agent(), a judgment that cannot be obtained THROWS: a script
  *   routes on the score, and there is no score that means "the call failed".
  *
- * Every model call — agent or judge — shares one scheduler: the journal (replay), the total
- * call cap (runaway-loop backstop), the concurrency ceiling, and the abort race. Abort is the
- * one error that propagates through everything: an aborted run must unwind, never read as a
- * null finding.
+ * Every model call — agent or judge — shares one scheduler: the journal (replay), the abort race,
+ * and the limits a run was given (calls, spend, calls in flight). An abort, a limit reached or a
+ * provider that has stopped serving ends the whole run: it propagates through everything and
+ * stops the calls still queued, because none of them may read as a null finding.
  */
 
 import { makeContexts } from "./contexts.ts";
 import { makeDecisions } from "./decisions.ts";
 import { exemptFromGuards, realClock } from "./determinism.ts";
 import {
+  abortReason,
   CAP_ERROR,
   errorMessage,
-  errorName,
   isAbortError,
   isFatal,
+  isRunEnding,
   OBSERVER_ERROR,
+  runEndingError,
+  SPEND_ERROR,
 } from "./errors.ts";
 import { callKey, judgeKey, type Journal, type JournalRecord } from "./journal.ts";
 import type {
@@ -57,19 +60,16 @@ import type {
   Workflow,
 } from "./types.ts";
 
-function abortError(): Error {
-  const error = new Error("run aborted");
-  error.name = "AbortError";
-  return error;
-}
-
 export interface SchedulerOptions<Args> {
   backend: Backend;
   judge: Judge;
   journal: Journal;
   signal?: AbortSignal;
-  maxAgents: number;
-  concurrency: number;
+  /** Aborted here, with the reason, when something ends the run; `run()` rejects with it. */
+  stop?: AbortController;
+  maxAgents?: number;
+  maxUsd?: number;
+  concurrency?: number;
   args: Args;
   /** Observes every settled call, live or replayed (see `CallReport`). */
   onCall?: (call: CallReport) => void;
@@ -79,14 +79,22 @@ export function makeApi<Args>({
   backend,
   judge,
   journal,
-  signal,
-  maxAgents,
-  concurrency,
+  signal: callerSignal,
+  stop = new AbortController(),
+  maxAgents = Number.POSITIVE_INFINITY,
+  maxUsd = Number.POSITIVE_INFINITY,
+  concurrency = Number.POSITIVE_INFINITY,
   args,
   onCall,
 }: SchedulerOptions<Args>): Workflow<Args> {
+  const signal = callerSignal ? AbortSignal.any([callerSignal, stop.signal]) : stop.signal;
   let inFlight = 0;
   let launched = 0;
+  let spentUsd = 0;
+  const inFlightCalls = new Set<AbortController>();
+  signal.addEventListener("abort", () => {
+    for (const call of inFlightCalls) call.abort(abortReason(signal));
+  });
   const waiters: Array<() => void> = [];
 
   function acquire(): Promise<void> {
@@ -106,27 +114,47 @@ export function makeApi<Args>({
     inFlight -= 1;
   }
 
-  /** Race a call against the abort signal so an in-flight call cannot outlive an abort. */
-  function raceAbort<T>(call: Promise<T>): Promise<T> {
-    if (!signal) return call;
-    return Promise.race([
-      call,
-      new Promise<never>((_, rejectRace) =>
-        signal.addEventListener(
-          "abort",
-          () => {
-            call.catch(() => {}); // silence the loser
-            rejectRace(abortError());
-          },
-          { once: true },
-        ),
-      ),
-    ]);
+  /**
+   * Make one call with its own abort signal, rejecting at the abort rather than waiting for the
+   * call to notice. Its own, because a signal gets slower with every listener on it and `fetch`
+   * leaves one behind per request: 40,000 calls sharing the run's signal spent 30 s on that.
+   */
+  async function abortable<T>(call: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const own = new AbortController();
+    inFlightCalls.add(own);
+    try {
+      return await new Promise<T>((resolveCall, rejectCall) => {
+        own.signal.addEventListener("abort", () => rejectCall(abortReason(own.signal)));
+        Promise.resolve(call(own.signal)).then(resolveCall, rejectCall);
+      });
+    } finally {
+      inFlightCalls.delete(own);
+    }
+  }
+
+  /** End the run with `error`: every call queued or in flight rejects with it too. */
+  function endRun(error: Error): Error {
+    stop.abort(error);
+    return error;
+  }
+
+  /** Count a live call's cost against `maxUsd`. The call that crosses it is already journaled. */
+  function charge(usage: Usage[], status: "ok" | "error"): void {
+    if (maxUsd === Number.POSITIVE_INFINITY) return;
+    const unpriced = usage.find((entry) => entry.cost === undefined);
+    if (unpriced || (status === "ok" && usage.length === 0)) {
+      const what = unpriced ? `${unpriced.model} reported no cost` : "a call reported no usage";
+      throw endRun(runEndingError(SPEND_ERROR, `maxUsd cannot be enforced: ${what}`));
+    }
+    for (const entry of usage) spentUsd += entry.cost?.usd ?? 0;
+    if (spentUsd < maxUsd) return;
+    const message = `spend limit reached: $${spentUsd.toFixed(4)} of maxUsd $${maxUsd}`;
+    throw endRun(runEndingError(SPEND_ERROR, `${message} — resume with a higher limit to go on`));
   }
 
   /**
    * Settle one model call through the shared scheduler: replay from the journal when cached,
-   * else enforce the cap, take a slot, run `call`, and journal the outcome. Rethrows failures
+   * else enforce the limits, take a slot, run `call`, and journal the outcome. Rethrows failures
    * (journaled as status "error"); callers decide whether that becomes null or propagates.
    * `record` is the journal entry's descriptive part (what was asked, and of whom). `call`
    * receives the meter its provider requests report usage to; the usage is journaled with the
@@ -135,7 +163,7 @@ export function makeApi<Args>({
   async function settle(
     key: string,
     record: JournalRecord,
-    call: (meter: Meter) => Promise<unknown>,
+    call: (meter: Meter, signal: AbortSignal) => Promise<unknown>,
   ): Promise<unknown> {
     const occurrence = journal.nextOccurrence(key);
     const cached = journal.replay(key, occurrence);
@@ -143,15 +171,10 @@ export function makeApi<Args>({
       observe({ kind: record.kind, status: "ok", replayed: true, usage: cached.usage });
       return cached.result;
     }
-    if (signal?.aborted) throw abortError();
+    if (signal.aborted) throw abortReason(signal);
     launched += 1;
     if (launched > maxAgents) {
-      const error = new Error(
-        `model-call cap reached (${maxAgents}) — a runaway loop backstop; raise maxAgents if` +
-          " the fan-out is intentional",
-      );
-      error.name = CAP_ERROR;
-      throw error;
+      throw endRun(runEndingError(CAP_ERROR, `model-call cap reached (maxAgents ${maxAgents})`));
     }
     await acquire();
     const started = realClock.now();
@@ -159,8 +182,9 @@ export function makeApi<Args>({
     const metered = () => (usage.length > 0 ? { usage } : {});
     let result: unknown;
     try {
-      if (signal?.aborted) throw abortError();
-      result = await raceAbort(exemptFromGuards(() => call((entry) => usage.push(entry))));
+      if (signal.aborted) throw abortReason(signal);
+      const meter: Meter = (entry) => usage.push(entry);
+      result = await abortable((own) => exemptFromGuards(() => call(meter, own)));
       journal.append({
         key,
         occurrence,
@@ -171,7 +195,8 @@ export function makeApi<Args>({
         ...metered(),
       });
     } catch (error) {
-      if (!isAbortError(error)) {
+      // A call stopped from outside has no outcome of its own to record.
+      if (!isAbortError(error) && error !== stop.signal.reason) {
         journal.append({
           key,
           occurrence,
@@ -181,13 +206,16 @@ export function makeApi<Args>({
           ms: realClock.now() - started,
           ...metered(),
         });
+        if (isRunEnding(error)) endRun(error);
         observe({ kind: record.kind, status: "error", replayed: false, usage });
+        charge(usage, "error");
       }
       throw error;
     } finally {
       release();
     }
     observe({ kind: record.kind, status: "ok", replayed: false, usage });
+    charge(usage, "ok");
     return result;
   }
 
@@ -196,9 +224,9 @@ export function makeApi<Args>({
     try {
       onCall?.(report);
     } catch (error) {
-      const failure = new Error(`onCall threw: ${errorMessage(error)}`, { cause: error });
-      failure.name = OBSERVER_ERROR;
-      throw failure;
+      throw endRun(
+        runEndingError(OBSERVER_ERROR, `onCall threw: ${errorMessage(error)}`, error),
+      );
     }
   }
 
@@ -222,11 +250,11 @@ export function makeApi<Args>({
       ...(context === undefined ? {} : { context }),
     };
     try {
-      return await settle(callKey(prompt, opts), record, (meter) =>
-        backend({ ...opts, prompt, signal, meter }),
+      return await settle(callKey(prompt, opts), record, (meter, own) =>
+        backend({ ...opts, prompt, signal: own, meter }),
       );
     } catch (error) {
-      if (isFatal(error) || errorName(error) === CAP_ERROR) throw error;
+      if (isFatal(error)) throw error;
       return null; // terminal failure: the caller filters; the journal has the story
     }
   }
@@ -240,8 +268,8 @@ export function makeApi<Args>({
     }
     const record: JournalRecord = { kind: "judge", state, questions, model: judge.model ?? null };
     const key = judgeKey(state, questions, judge.model);
-    const response = (await settle(key, record, (meter) =>
-      judge({ state, questions, signal, meter }),
+    const response = (await settle(key, record, (meter, own) =>
+      judge({ state, questions, signal: own, meter }),
     )) as { answers?: Record<string, { type?: string }> } | null | undefined;
     for (const [id, question] of Object.entries(questions)) {
       if (response?.answers?.[id]?.type === question.type) continue;
