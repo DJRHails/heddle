@@ -19,12 +19,11 @@
  *   sequential steps. Each step is one agent call through the same scheduler, journaled with
  *   the context's name.
  *
- * Judgment (see decisions.ts for feels/match built on it):
- * - judge(state, question) -> Promise<answer>: one typed question about a state, answered with
- *   calibrated probabilities by the run's judge (Jev, or a text model emulating Jev's contract
- *   through structured output). Unlike agent(), a judgment that cannot be obtained THROWS: null
- *   is reserved for "the model is unsure", which is a real outcome a script routes on, so an
- *   infrastructure failure must not be spelled the same way.
+ * Judgment (see decisions.ts for judge, rank and match):
+ * - One judge request carries any number of typed questions about one state, answered with
+ *   probabilities by the run's judge (Jev, or a text model emulating Jev's contract through
+ *   structured output). Unlike agent(), a judgment that cannot be obtained THROWS: a script
+ *   routes on the score, and there is no score that means "the call failed".
  *
  * Every model call — agent or judge — shares one scheduler: the journal (replay), the total
  * call cap (runaway-loop backstop), the concurrency ceiling, and the abort race. Abort is the
@@ -35,10 +34,18 @@
 import { makeContexts } from "./contexts.ts";
 import { makeDecisions } from "./decisions.ts";
 import { exemptFromGuards, realClock } from "./determinism.ts";
+import {
+  CAP_ERROR,
+  errorMessage,
+  errorName,
+  isAbortError,
+  isFatal,
+  OBSERVER_ERROR,
+} from "./errors.ts";
 import { callKey, judgeKey, type Journal, type JournalRecord } from "./journal.ts";
 import type {
   AgentOptions,
-  AnswerFor,
+  AnswersFor,
   Backend,
   CallReport,
   Judge,
@@ -50,29 +57,10 @@ import type {
   Workflow,
 } from "./types.ts";
 
-export function isAbortError(error: unknown): boolean {
-  return error instanceof Error && error.name === "AbortError";
-}
-
-const OBSERVER_ERROR = "ObserverError";
-
-/** Failures no primitive turns into `null`: an abort, and an `onCall` observer that threw. */
-function isFatal(error: unknown): boolean {
-  return isAbortError(error) || errorName(error) === OBSERVER_ERROR;
-}
-
 function abortError(): Error {
   const error = new Error("run aborted");
   error.name = "AbortError";
   return error;
-}
-
-function errorName(error: unknown): string | undefined {
-  return error instanceof Error ? error.name : undefined;
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 export interface SchedulerOptions<Args> {
@@ -162,7 +150,7 @@ export function makeApi<Args>({
         `model-call cap reached (${maxAgents}) — a runaway loop backstop; raise maxAgents if` +
           " the fan-out is intentional",
       );
-      error.name = "CapError";
+      error.name = CAP_ERROR;
       throw error;
     }
     await acquire();
@@ -238,32 +226,31 @@ export function makeApi<Args>({
         backend({ ...opts, prompt, signal, meter }),
       );
     } catch (error) {
-      if (isFatal(error) || errorName(error) === "CapError") throw error;
+      if (isFatal(error) || errorName(error) === CAP_ERROR) throw error;
       return null; // terminal failure: the caller filters; the journal has the story
     }
   }
 
-  async function judgeOne<Q extends Question>(state: unknown, question: Q): Promise<AnswerFor<Q>> {
+  async function askJudge<Questions extends Record<string, Question>>(
+    state: unknown,
+    questions: Questions,
+  ): Promise<AnswersFor<Questions>> {
     if (state === undefined) {
-      throw new TypeError("judge(state, question): state is required (a string or JSON value)");
+      throw new TypeError("a judgment needs a state to judge (a string or JSON value)");
     }
-    if (!question || typeof question.type !== "string") {
-      throw new TypeError(
-        'judge(state, question): question must be {type: "noul" | "choice" | "score", ...}',
-      );
-    }
-    const record: JournalRecord = { kind: "judge", state, question, model: judge.model ?? null };
-    const key = judgeKey(state, question, judge.model);
+    const record: JournalRecord = { kind: "judge", state, questions, model: judge.model ?? null };
+    const key = judgeKey(state, questions, judge.model);
     const response = (await settle(key, record, (meter) =>
-      judge({ state, questions: { q: question }, signal, meter }),
+      judge({ state, questions, signal, meter }),
     )) as { answers?: Record<string, { type?: string }> } | null | undefined;
-    const answer = response?.answers?.q;
-    if (!answer || answer.type !== question.type) {
+    for (const [id, question] of Object.entries(questions)) {
+      if (response?.answers?.[id]?.type === question.type) continue;
+      const got = JSON.stringify(response?.answers?.[id]) ?? "nothing";
       throw new Error(
-        `judge returned no ${question.type} answer — got ${JSON.stringify(response).slice(0, 200)}`,
+        `judge returned no ${question.type} answer for question "${id}" — got ${got.slice(0, 200)}`,
       );
     }
-    return answer as AnswerFor<Q>;
+    return response?.answers as AnswersFor<Questions>;
   }
 
   async function parallel<T>(thunks: ReadonlyArray<Thunk<T>>): Promise<Array<Awaited<T> | null>> {
@@ -328,8 +315,7 @@ export function makeApi<Args>({
     agent: agent as Workflow<Args>["agent"],
     parallel,
     pipeline: pipeline as Workflow<Args>["pipeline"],
-    judge: judgeOne,
-    ...makeDecisions(judgeOne),
+    ...makeDecisions(askJudge),
     context: makeContexts(agentCall),
     args,
   };

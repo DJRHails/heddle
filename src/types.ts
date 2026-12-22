@@ -109,6 +109,11 @@ export type Answer = NoulAnswer | ChoiceAnswer | ScoreAnswer;
 /** The answer type a question type produces. */
 export type AnswerFor<Q extends Question> = Extract<Answer, { type: Q["type"] }>;
 
+/** One answer per question id. */
+export type AnswersFor<Questions extends Record<string, Question>> = {
+  [Id in keyof Questions]: AnswerFor<Questions[Id]>;
+};
+
 export interface JudgeRequest {
   state: unknown;
   questions: Record<string, Question>;
@@ -141,9 +146,35 @@ export type Stage<Previous, Item, Next> = (
   index: number,
 ) => Next | Promise<Next>;
 
-export interface DecisionOptions {
-  /** The winning probability a decision needs; below it the decision is `null` ("unsure"). */
-  confidence?: number;
+/** What `rank` scores an item on. A string is a noul: a statement to judge true or false. */
+export type RankQuestion = string | NoulQuestion | ScoreQuestion;
+
+export interface RankOptions<Id extends string> {
+  /** Combines an item's scores into the one it is ranked by; required with several questions. */
+  by?: (scores: Record<Id, number>) => number;
+}
+
+export interface Ranked<Item, Id extends string> {
+  item: Item;
+  /** The item's position in the input. */
+  index: number;
+  /** What it was ranked by. */
+  score: number;
+  /** Every question's own score: p(yes) for a noul, the expected level for a score question. */
+  scores: Record<Id, number>;
+}
+
+/** An item the judge could not score: not a low score, and never in `ranked`. */
+export interface Unscored<Item> {
+  item: Item;
+  index: number;
+  error: string;
+}
+
+export interface Ranking<Item, Id extends string> {
+  /** Best first; ties keep the input order. */
+  ranked: Array<Ranked<Item, Id>>;
+  unscored: Array<Unscored<Item>>;
 }
 
 /** A context file's pinned contract and starting state (see contexts.ts). */
@@ -214,18 +245,26 @@ export interface Workflow<Args = unknown> {
   ): Promise<Array<E | null>>;
   pipeline<A>(items: readonly A[], ...stages: Array<Stage<unknown, A, unknown>>): Promise<unknown[]>;
 
-  /** One typed question about a state, answered with calibrated probabilities. Throws on failure. */
+  /** One typed question about a state, answered with probabilities. Throws on failure. */
   judge<Q extends Question>(state: unknown, question: Q): Promise<AnswerFor<Q>>;
+  /** Many questions about one state in one request, answered under the same ids. */
+  judge<const Questions extends Record<string, Question>>(
+    state: unknown,
+    questions: Questions,
+  ): Promise<AnswersFor<Questions>>;
 
-  /** Does the state fit the description? `null` when the judge is unsure under `confidence`. */
-  feels(state: unknown, description: string, opts?: DecisionOptions): Promise<boolean | null>;
+  /** Scores every item on every question, one request each, and returns them best first. */
+  rank<Item, Id extends string>(
+    items: readonly Item[],
+    questions: Readonly<Record<Id, RankQuestion>>,
+    opts?: RankOptions<Id>,
+  ): Promise<Ranking<Item, Id>>;
 
-  /** Which label fits the state best? `null` when the winner is under `confidence`. */
+  /** Which label fits the state best, and how the probability is spread over all of them. */
   match<Label extends string>(
     state: unknown,
     criteria: readonly Label[] | Readonly<Record<Label, string | null>>,
-    opts?: DecisionOptions,
-  ): Promise<Label | null>;
+  ): Promise<{ label: Label; probabilities: Record<Label, number> }>;
 
   /** A named context file the model manages itself; names are unique per run. */
   context(name: string, options: ContextOptions): ContextFile;

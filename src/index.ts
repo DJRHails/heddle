@@ -2,7 +2,8 @@ export { run } from "./runner.ts";
 export { costBreakdown } from "./costs.ts";
 export type { CostBreakdown, CostGroup, CostTotals } from "./costs.ts";
 export type { RunOptions } from "./runner.ts";
-export { makeApi, isAbortError } from "./primitives.ts";
+export { isAbortError } from "./errors.ts";
+export { makeApi } from "./primitives.ts";
 export { Journal, callKey, judgeKey } from "./journal.ts";
 export type { JournalEntry } from "./journal.ts";
 export { makeContexts } from "./contexts.ts";
@@ -13,6 +14,7 @@ export type {
   AgentOptions,
   Answer,
   AnswerFor,
+  AnswersFor,
   Backend,
   BackendRequest,
   CallReport,
@@ -20,7 +22,6 @@ export type {
   ChoiceQuestion,
   ContextFile,
   ContextOptions,
-  DecisionOptions,
   Instructions,
   JsonSchema,
   Judge,
@@ -30,12 +31,17 @@ export type {
   NoulAnswer,
   NoulQuestion,
   Question,
+  Ranked,
+  Ranking,
+  RankOptions,
+  RankQuestion,
   ScoreAnswer,
   ScoreQuestion,
   Script,
   Stage,
   StepOptions,
   Thunk,
+  Unscored,
   Usage,
   Workflow,
 } from "./types.ts";

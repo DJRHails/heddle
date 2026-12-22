@@ -22,7 +22,7 @@ import type { AgentOptions, Question, Usage } from "./types.ts";
 /** What was asked, and of whom. */
 export type JournalRecord =
   | { kind: "agent"; prompt: string; opts: AgentOptions; context?: string }
-  | { kind: "judge"; state: unknown; question: Question; model: string | null };
+  | { kind: "judge"; state: unknown; questions: Record<string, Question>; model: string | null };
 
 /** How it went. */
 export type JournalOutcome = { status: "ok"; result: unknown } | { status: "error"; error: string };
@@ -64,9 +64,13 @@ export function callKey(prompt: string, opts: AgentOptions): string {
   return digest({ prompt, semantic });
 }
 
-/** The cache key for one judgment: the state, the question, and the judge model. */
-export function judgeKey(state: unknown, question: Question, model: string | undefined): string {
-  return digest({ judge: { state, question, model: model ?? null } });
+/** The cache key for one judge request: the state, every question in it, and the judge model. */
+export function judgeKey(
+  state: unknown,
+  questions: Record<string, Question>,
+  model: string | undefined,
+): string {
+  return digest({ judge: { state, questions, model: model ?? null } });
 }
 
 function digest(value: unknown): string {

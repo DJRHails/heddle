@@ -13,6 +13,8 @@ const USAGE: Usage = {
   cost: { usd: 0.002, source: "provider", basis: "response receipt" },
 };
 
+const URGENT = { type: "noul", instructions: "It is urgent." } as const;
+
 /** A backend that meters one fixed usage per call and echoes the prompt. */
 const meteredBackend: Backend = async ({ prompt, meter }) => {
   meter?.(USAGE);
@@ -50,13 +52,13 @@ describe("usage metering", () => {
       return { q: { yes: 0.9 } };
     };
     const reports: CallReport[] = [];
-    const script = async (w: Workflow) => [await w.agent("doomed"), await w.feels("s", "x")];
+    const script = async (w: Workflow) => [await w.agent("doomed"), await w.judge("s", URGENT)];
     const result = await run(script, {
       backend: failing,
       judge: llmJudge(failing),
       onCall: (c) => reports.push(c),
     });
-    expect(result).toEqual([null, true]);
+    expect(result).toEqual([null, { type: "noul", noul: 0.9 }]);
     expect(reports).toEqual([
       { kind: "agent", status: "error", replayed: false, usage: [USAGE] },
       { kind: "judge", status: "ok", replayed: false, usage: [USAGE] },
