@@ -22,7 +22,7 @@
  * lists the item under `unscored` with the reason, so an outage cannot read as "ranked last".
  */
 
-import { CAP_ERROR, errorMessage, errorName, isFatal } from "./errors.ts";
+import { errorMessage, isFatal } from "./errors.ts";
 import type {
   AnswerFor,
   AnswersFor,
@@ -162,7 +162,7 @@ export function makeDecisions(ask: AskJudge): Pick<Workflow, "judge" | "rank" | 
         const scores = Object.entries(answers).map(([id, answer]) => [id, numberFrom(id, answer)]);
         return { ok: true, scores: Object.fromEntries(scores) as Record<Id, number> };
       } catch (error) {
-        if (isFatal(error) || errorName(error) === CAP_ERROR) throw error;
+        if (isFatal(error)) throw error;
         return { ok: false, error: errorMessage(error) };
       }
     }

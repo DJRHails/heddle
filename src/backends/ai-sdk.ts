@@ -14,9 +14,10 @@
  * models that support neither), OpenAI's `json_schema`, or plain `json_object` mode. No forced
  * `tool_choice`, which Opus 5.5 and Sonnet 5.5 reject. The reply is parsed and validated here
  * (ajv) and a shape mismatch retries the model with the validation errors appended, bounded by
- * MAX_SCHEMA_RETRIES. Transient failures (the provider's retryable
- * APICallErrors: 408/409/429/5xx and network errors) retry with backoff, also bounded; after
- * the bounds the call throws, which agent() records and resolves to null.
+ * MAX_SCHEMA_RETRIES. Transient failures (the provider's retryable APICallErrors: 408/409/5xx
+ * and network errors) retry with backoff, also bounded; after the bounds the call throws, which
+ * agent() records and resolves to null. How many requests are in flight, and what a rate limit
+ * does, is the pacer's business (pacer.ts).
  */
 
 import {
@@ -32,7 +33,8 @@ import {
 
 import { MAX_SCHEMA_RETRIES, schemaErrors } from "../schema.ts";
 import type { Backend, JsonSchema, Meter, Usage } from "../types.ts";
-import { withRetries } from "./transport.ts";
+import { type Failure, Pacer } from "./pacer.ts";
+import { classifyHttp } from "./transport.ts";
 
 const RETURN_VALUE_CONTRACT =
   "Your final message text is returned verbatim to a program as its data — output only the" +
@@ -52,8 +54,17 @@ export interface AiSdkConfig {
   defaultModel: string;
 }
 
-function isTransient(error: unknown): boolean {
-  return APICallError.isInstance(error) && error.isRetryable;
+/** A request's fixed cost, in output tokens: a rough figure, so short replies still count. */
+const REQUEST_OVERHEAD_TOKENS = 100;
+
+function failureOf(error: unknown): Failure {
+  if (!APICallError.isInstance(error)) return { kind: "permanent" };
+  return classifyHttp({
+    status: error.statusCode,
+    headers: error.responseHeaders,
+    body: error.responseBody ?? error.message,
+    retryable: error.isRetryable,
+  });
 }
 
 /** A provider's cost receipt, when its raw usage carries one (OpenRouter's `usage.cost`). */
@@ -85,23 +96,25 @@ function toUsage(model: LanguageModelV4, reply: LanguageModelV4GenerateResult): 
   };
 }
 
-/** What every request of one backend call shares: the model, the abort, and the meter. */
+/** What every request of one backend call shares: the model, its pacer, the abort, the meter. */
 interface Connection {
   model: LanguageModelV4;
+  pacer: Pacer;
   signal: AbortSignal | undefined;
   meter: Meter | undefined;
 }
 
-/** One provider request, retried while transient, and metered whether or not it is used. */
+/** One provider request, sent when the pacer has room, metered whether or not it is used. */
 async function generate(
   options: Omit<LanguageModelV4CallOptions, "abortSignal">,
-  { model, signal, meter }: Connection,
+  { model, pacer, signal, meter }: Connection,
 ): Promise<LanguageModelV4GenerateResult> {
-  const reply = await withRetries(
-    () => Promise.resolve(model.doGenerate({ ...options, abortSignal: signal })),
-    isTransient,
+  const reply = await pacer.send({
+    attempt: () => Promise.resolve(model.doGenerate({ ...options, abortSignal: signal })),
+    failureOf,
+    work: ({ usage }) => REQUEST_OVERHEAD_TOKENS + (usage.outputTokens.total ?? 0),
     signal,
-  );
+  });
   meter?.(toUsage(model, reply));
   return reply;
 }
@@ -134,8 +147,18 @@ export function aiSdkBackend({ provider, defaultModel }: AiSdkConfig): Backend {
   }
   if (!defaultModel) throw new TypeError("aiSdkBackend({defaultModel}): defaultModel is required");
 
-  return async function backend({ prompt, system, schema, model, maxTokens, signal, meter }) {
-    const connection = { model: resolveModel(provider, model ?? defaultModel), signal, meter };
+  // One pacer per model of this backend, since providers limit each model separately. The API key
+  // is inside the provider, so two backends pace separately but share a model's saved limit.
+  const pacers = new Map<string, Pacer>();
+  function pacerFor(model: LanguageModelV4): Pacer {
+    const pacer = pacers.get(model.modelId) ?? new Pacer(`${model.provider}/${model.modelId}`);
+    pacers.set(model.modelId, pacer);
+    return pacer;
+  }
+
+  const backend: Backend = async ({ prompt, system, schema, model: id, maxTokens, signal, meter }) => {
+    const model = resolveModel(provider, id ?? defaultModel);
+    const connection = { model, pacer: pacerFor(model), signal, meter };
     const budget = maxTokens ?? 2048;
     if (!schema) {
       const contract = system ? `${system}\n\n${RETURN_VALUE_CONTRACT}` : RETURN_VALUE_CONTRACT;
@@ -152,6 +175,7 @@ export function aiSdkBackend({ provider, defaultModel }: AiSdkConfig): Backend {
     }
     return structured({ prompt, system, schema, budget, connection });
   };
+  return Object.assign(backend, { paced: true });
 }
 
 /**

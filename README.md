@@ -24,6 +24,7 @@ belongs to an unrelated package, so install from GitHub ([Install](#install)).
 - [Design review](#design-review-what-this-is-and-what-it-deliberately-is-not) ·
   [Departures from the prior art](#departures-from-the-prior-art-claude-codes-workflow-tool-and-why) ·
   [Kept from the prior art](#kept-from-the-prior-art-because-it-is-right)
+- [Pacing and limits](#pacing-and-limits)
 - [Decisions: score, rank, then spend](#decisions-score-rank-then-spend)
 - [Context files](#context-files-a-leaf-that-manages-its-own-memory)
 - [API](#api) · [Worked example](#worked-example) · [Validation](#validation)
@@ -131,7 +132,7 @@ the Agent SDK's subagents covers the *primitives* in an afternoon but gives you 
 three properties above, and each is subtle enough to get wrong (see the null-vs-finding rule).
 The verdict: build the ~600-line library, not a framework. One runtime dependency (ajv).
 (That was the size of the first JavaScript version. With the TypeScript port, the decision
-primitives, the judges and context files, `src/` is now about 2,100 lines.) The second runtime
+primitives, the judges, context files and pacing, `src/` is now about 2,600 lines.) The second runtime
 dependency, `@ai-sdk/provider`, came with provider-generic backends: it is the AI SDK's
 specification (types plus its error classes, depending only on `json-schema`), not the AI SDK's
 `generateText` loop. heddle calls a model's `doGenerate` directly, so retries, schema
@@ -150,7 +151,7 @@ validation and metering stay heddle's.
 - **No await-rewriting.** The prior art parses and rewrites the script (acorn) to wrap every
   `await` so abort/pause/budget can act at each suspension point. That machinery buys little:
   every suspension that costs money or time already passes through `agent()`, so abort
-  (AbortSignal, raced against in-flight calls), the token/agent budget, and the concurrency cap
+  (AbortSignal, raced against in-flight calls), the spend and call limits, and the pacing
   are all enforced there — 30 lines instead of a compiler pass. What is lost: interrupting a
   script that busy-loops in pure JS without calling `agent()` (a wall-clock watchdog on the
   process covers it), and mid-run pause (kill + journal resume covers it).
@@ -183,8 +184,49 @@ validation and metering stay heddle's.
   early-exit on zero, "compare against the other findings".
 - `parallel` takes thunks, not promises — a promise is already running and unthrottleable, and
   the mistake is silent, so passing one is a loud `TypeError`.
-- Backstops: a concurrency cap from `availableParallelism()`, and a hard total-agent cap
-  (default 1000) so a judgment-driven rewrite loop cannot run away.
+
+## Pacing and limits
+
+**heddle sends as much at once as the provider will take, and stops only at limits you set.**
+There is no default cap on calls or on calls in flight. The old cap of 1,000 calls failed quietly:
+past it, a fan-out filled up with `null`s.
+
+The backends and judges heddle ships send every request, retries and schema re-asks included,
+through a pacer ([`src/backends/pacer.ts`](src/backends/pacer.ts)), one per model:
+
+- **It climbs** until the provider objects, doubling each round trip from 8 in flight.
+- **On a rate limit** (429, 503, 529) it cuts back, waits for `Retry-After` or a jittered backoff,
+  resends what was rejected, then creeps up again. A rejected request has not failed, so it uses
+  none of its three retries and is never lost to a `null`.
+- **When more in flight brings no more output**, it goes back to the level that did as well. Some
+  providers queue rather than reject.
+- **It remembers.** What each model sustained is saved in `~/.cache/heddle/limits.json`
+  (`$XDG_CACHE_HOME` is honoured), and the next run starts at 80% of it, halving per week of age.
+  Deleting the file only costs a slower start.
+
+Measured on a stub that serves 100 at a time in about a second (ideal 100 a second, 2,000 calls):
+77 a second from a cold start and 85 from a saved limit, with no call lost; the old default did 10
+on the same 12-core machine. Live on 2026-12-22, 3,000 one-question Jev judgments took 21 seconds,
+then 19 from the saved limit, with none failed. Jev never rejected a request; past about 100 in
+flight, extra requests only waited longer.
+
+What ends a run, as an error and never as `null`s:
+
+| limit | set by |
+| --- | --- |
+| `maxUsd` | you: the cost of this run's live calls. Every call must report a cost, or the run fails |
+| `maxAgents` | you: live model calls, agents and judgments together |
+| out of credit | the provider: a 402, or the wording OpenAI, Anthropic and OpenRouter use |
+| rate-limited for good | the provider: every request rejected for ten minutes, or a longer wait asked for |
+
+The calls still queued are dropped, everything settled is in the journal, and a resume goes on from
+there. **A loop that a judgment controls has no bound but its own**, so give it one, or set
+`maxUsd`.
+
+`concurrency` is still there as a ceiling. Set it for a small local server, where a climb means
+long waits. A backend or judge you write yourself gets a cautious default (the core count less two,
+16 at most) unless you mark it `paced: true`, since nothing else would hold it back. If either
+seam is unmarked, the ceiling covers both.
 
 ## Decisions: score, rank, then spend
 
@@ -269,9 +311,8 @@ Rules the primitives follow, and why:
 - **No sampling mode (Probably's `chaos`).** It needs a random draw, which the determinism
   guards forbid for good reason; pass a seed through `args` and sample in plain code if you want
   it.
-- Judgments share the scheduler with agents: the journal, the total-call cap (`maxAgents`
-  counts both — a rewrite loop is precisely the loop that could run away), the concurrency ceiling,
-  and the abort race.
+- Judgments share the scheduler with agents: the journal, the limits (`maxAgents` and `maxUsd`
+  count both), the concurrency ceiling, and the abort race.
 
 ## Context files: a leaf that manages its own memory
 
@@ -332,7 +373,7 @@ Everything is typed: a script takes `Workflow<Args>` and the types below are exp
 strips types natively, so `node script.ts` needs no build step, and the package ships `dist/`
 (built by `tsc`, with declarations) for consumers.
 
-- `run(scriptPathOrFn, { backend, judge?, journalPath?, resume?, signal?, maxAgents?, concurrency?, args?, onCall? })`
+- `run(scriptPathOrFn, { backend, judge?, journalPath?, resume?, signal?, maxAgents?, maxUsd?, concurrency?, args?, onCall? })`
   → the script's return value (typed when given the function; `unknown` from a path). `judge`
   defaults to `llmJudge(backend)`. `onCall` observes every settled model call, live or replayed,
   as `{kind, status, replayed, usage}`. It runs in the issuing call's async context, so an
@@ -342,7 +383,8 @@ strips types natively, so `node script.ts` needs no build step, and the package 
 - `w.agent(prompt, { system?, model?, maxTokens? })` → the final text, or `null` on terminal
   failure (journaled). `w.agent<T>(prompt, { schema, … })` → `T | null`: the schema guarantees
   the shape and `T` names it.
-- `w.parallel(thunks)` → array with `null` for failures; never rejects (except abort).
+- `w.parallel(thunks)` → array with `null` for failures; rejects only on an abort or
+  a limit that ends the run.
 - `w.pipeline(items, ...stages)` → per-item chains, no cross-stage barrier; stage callbacks get
   `(previous, originalItem, index)`, with `previous` typed from the stage before (up to four
   stages; beyond that it is `unknown`).
@@ -362,8 +404,9 @@ strips types natively, so `node script.ts` needs no build step, and the package 
   `file.text` is the live file and `file.steps` counts settled steps.
 - Backends (`Backend`) are plain async functions `({prompt, system, schema, model, maxTokens,
   signal, meter}) → result`; `aiSdkBackend({provider, defaultModel})` drives any AI SDK
-  provider through the specification's low-level `doGenerate`. Retryable provider errors
-  (408/409/429/5xx and network failures) retry with backoff. The Agent SDK drops in behind the
+  provider through the specification's low-level `doGenerate`. Faults (408/409/5xx and network
+  failures) retry three times with backoff; rate limits are the pacer's (see "Pacing and
+  limits"). The Agent SDK drops in behind the
   same signature when tool-using subagents are needed. A backend that can measure cost reports
   each provider request to `meter` as a `Usage` (`{model, inputTokens, outputTokens,
   cacheReadTokens?, cacheWriteTokens?}`). `aiSdkBackend` meters every provider request, schema
@@ -509,7 +552,7 @@ illustrate the behaviour, not as measurements.
 - `npm run check` — `tsc --noEmit` over `src`, `test`, `examples` and `evals` (strict, with
   `noUncheckedIndexedAccess` and `erasableSyntaxOnly`, so every file also runs under Node's
   type stripping), `oxlint`, then the tests. `npm run build` emits `dist/` with declarations.
-- `npm test` — 127 tests against stub backends and judges, mocked fetch and fixture records. The
+- `npm test` — 152 tests against stub backends and judges, mocked fetch and fixture records. The
   monitor-eval tests (metrics, pricing, the harness's cost attribution, each arm, each
   converter's rendering and label checks) are summarised in [`evals/README.md`](evals/README.md);
   the rest cover the library. Metering: usage reported to `onCall` live and again on replay
@@ -524,7 +567,11 @@ illustrate the behaviour, not as measurements.
   `parallel` null-on-failure without rejection; thunks-vs-promises `TypeError`; determinism
   guards throwing (and restoring); resume replaying unchanged calls and re-running only the
   edited one; failed calls re-running on resume; per-occurrence replay of byte-identical
-  repeats; the call cap; abort unwinding in-flight calls; the concurrency ceiling. Decisions:
+  repeats; abort unwinding in-flight calls; the concurrency ceiling. Pacing, on a fake clock:
+  climbing to a hard cap without losing a request, keeping up with token buckets, settling on a
+  provider that queues, `Retry-After`, giving up on an empty account or a long outage, and saved
+  limits. Run limits: 1,200 calls with no `null`, and `maxAgents`, `maxUsd` and an empty account
+  each ending the run. Decisions:
   `judge` with one question and with many in one request, throwing on an outage or a missing
   answer; `rank` ordering, ties, `by`, unscored items kept apart, and a new `by` replaying the
   journaled scores; `match` from labels and from descriptions, refusing one label; judgments

@@ -25,7 +25,7 @@ const { values, positionals } = parseArgs({
   allowPositionals: true,
   options: {
     limit: { type: "string" },
-    concurrency: { type: "string", default: "8" },
+    concurrency: { type: "string" },
   },
 });
 
@@ -63,7 +63,7 @@ for (const arm of selected) {
   const result = await evaluateArm(dataset, items, arm, {
     backend,
     journalPath: join(journals, `${arm.name}.jsonl`),
-    concurrency: Number(values.concurrency),
+    concurrency: values.concurrency ? Number(values.concurrency) : undefined,
   });
   writeFileSync(join(results, `${arm.name}.json`), `${JSON.stringify(result, null, 2)}\n`);
   settled.push(result);
