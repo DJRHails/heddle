@@ -15,19 +15,15 @@ const usage = (usd?: number): Usage => ({
 });
 
 /** Echoes after a tick, reporting `usd` per call, and records what was asked. */
-function meteredBackend(usd?: number, paced = false) {
+function meteredBackend(usd?: number) {
   const asked: string[] = [];
-  const seen = { inFlight: 0, peak: 0 };
-  const call: Backend = async ({ prompt, meter }) => {
+  const backend: Backend = async ({ prompt, meter }) => {
     asked.push(prompt);
-    seen.inFlight += 1;
-    seen.peak = Math.max(seen.peak, seen.inFlight);
     await new Promise((resolveTick) => setTimeout(resolveTick, 1));
-    seen.inFlight -= 1;
     meter?.(usage(usd));
     return `echo:${prompt}`;
   };
-  return { backend: Object.assign(call, { paced }), asked, seen };
+  return { backend, asked };
 }
 
 const fanOut = (count: number) => (w: Workflow) =>
@@ -48,15 +44,6 @@ describe("no limit by default", () => {
     await run(fanOut(50), { backend });
     expect(signals.size).toBe(50);
     expect(signals).not.toContain(undefined);
-  });
-
-  it("leaves a paced backend to itself, and holds back one that is not", async () => {
-    const paced = meteredBackend(undefined, true);
-    await run(fanOut(100), { backend: paced.backend });
-    expect(paced.seen.peak).toBe(100);
-    const plain = meteredBackend();
-    await run(fanOut(100), { backend: plain.backend });
-    expect(plain.seen.peak).toBeLessThanOrEqual(16);
   });
 });
 

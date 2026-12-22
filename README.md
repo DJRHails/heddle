@@ -192,8 +192,8 @@ validation and metering stay heddle's.
 There is no default cap on calls or on calls in flight. The old cap of 1,000 calls failed quietly:
 past it, a fan-out filled up with `null`s.
 
-The backends and judges heddle ships send every request, retries and schema re-asks included,
-through a pacer ([`src/backends/pacer.ts`](src/backends/pacer.ts)), one per model:
+Every backend and judge is paced, including ones you write, with nothing to declare. Each has a
+pacer per model ([`src/backends/pacer.ts`](src/backends/pacer.ts)):
 
 - **It climbs** until the provider objects, doubling each round trip from 8 in flight.
 - **On a rate limit** (429, 503, 529) it cuts back, waits for `Retry-After` or a jittered backoff,
@@ -224,10 +224,18 @@ The calls still queued are dropped, everything settled is in the journal, and a 
 there. **A loop that a judgment controls has no bound but its own**, so give it one, or set
 `maxUsd`.
 
-`concurrency` is still there as a ceiling. Set it for a small local server, where a climb means
-long waits. A backend or judge you write yourself gets a cautious default (the core count less two,
-16 at most) unless you mark it `paced: true`, since nothing else would hold it back. If either
-seam is unmarked, the ceiling covers both.
+heddle's own backends and judges pace each request, retries and schema re-asks included. One you
+write is paced by whole calls ([`src/backends/paced.ts`](src/backends/paced.ts)), and wrapping one
+of heddle's in a function of yours changes nothing. In your own:
+
+- **Let a rate limit throw.** heddle knows one by the error's `status` or `statusCode`, its cause's,
+  or a message like `HTTP 429 …`, and calls again when the provider has room. Retrying inside the
+  backend works too, but heddle then only sees slow calls. Any other error is final, as it was.
+- **Report usage**, so a stage of long replies does not read as a slow provider.
+- **Name the model**, in the `agent` call or on the judge, to have its limit remembered.
+
+`concurrency` caps the calls in flight, agents and judgments together. Set it when something other
+than the provider is scarce: a small local server, or a backend that starts a process per call.
 
 ### Several questions about one text
 
@@ -345,7 +353,7 @@ Rules the primitives follow, and why:
   guards forbid for good reason; pass a seed through `args` and sample in plain code if you want
   it.
 - Judgments share the scheduler with agents: the journal, the limits (`maxAgents` and `maxUsd`
-  count both), the concurrency ceiling, and the abort race.
+  count both), the pacing, and the abort race.
 
 ## Context files: a leaf that manages its own memory
 
@@ -604,7 +612,8 @@ illustrate the behaviour, not as measurements.
   repeats; abort unwinding in-flight calls; the concurrency ceiling. Pacing, on a fake clock:
   climbing to a hard cap without losing a request, keeping up with token buckets, settling on a
   provider that queues, `Retry-After`, giving up on an empty account or a long outage, and saved
-  limits. Shared prefixes: the first request alone and the rest together, ahead of other texts, under
+  limits; and the same for backends and judges heddle did not write, with its own never paced
+  twice. Shared prefixes: the first request alone and the rest together, ahead of other texts, under
   one session id; the marker for Claude; journals that survive the move. Run limits: 1,200 calls with no `null`, and `maxAgents`, `maxUsd` and an empty account
   each ending the run. Decisions:
   `judge` with one question and with many in one request, throwing on an outage or a missing

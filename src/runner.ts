@@ -11,7 +11,6 @@
  * Math.random(), Date.now(), bare Date() and argless new Date() throw; new Date(x) works.
  */
 
-import { availableParallelism } from "node:os";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -41,8 +40,8 @@ export interface RunOptions<Args = unknown> {
    */
   maxUsd?: number;
   /**
-   * The most model calls in flight. Omit it for heddle's own backends and judges: they find what
-   * the provider sustains. Any other backend gets a ceiling from the CPU count, 16 at most.
+   * The most model calls in flight, agents and judgments together. Omit it and heddle finds what
+   * the provider sustains; set it when something else is scarce, such as this machine's memory.
    */
   concurrency?: number;
   /** Passed through to the script verbatim as `w.args`. */
@@ -54,12 +53,6 @@ export interface RunOptions<Args = unknown> {
    * A call cut short by `signal` is not reported.
    */
   onCall?: (call: CallReport) => void;
-}
-
-/** No ceiling when both seams pace themselves; else a cautious one, as nothing else holds back. */
-function defaultConcurrency(backend: Backend, judge: Judge): number {
-  if (backend.paced && judge.paced) return Number.POSITIVE_INFINITY;
-  return Math.max(1, Math.min(16, availableParallelism() - 2));
 }
 
 /**
@@ -85,18 +78,17 @@ export async function run(
   if (maxUsd !== undefined && !(maxUsd > 0)) {
     throw new TypeError("run(script, {maxUsd}): maxUsd must be a positive number of dollars");
   }
-  const decider = judge ?? llmJudge(backend);
   const stop = new AbortController();
   const journal = new Journal(options.journalPath ?? null, { resume: options.resume ?? false });
   const api = makeApi({
     backend,
-    judge: decider,
+    judge: judge ?? llmJudge(backend),
     journal,
     signal: options.signal,
     stop,
     maxAgents: options.maxAgents,
     maxUsd,
-    concurrency: options.concurrency ?? defaultConcurrency(backend, decider),
+    concurrency: options.concurrency,
     args: options.args,
     onCall: options.onCall,
   });

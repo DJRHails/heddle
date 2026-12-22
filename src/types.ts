@@ -62,13 +62,11 @@ export interface BackendRequest extends Omit<AgentOptions, "prefix"> {
 
 /**
  * A backend writes. It resolves the final text, or the schema-conforming payload when a schema
- * was given, and throws after its own bounded retries — `agent()` turns that into `null`.
+ * was given, and throws after its own bounded retries — `agent()` turns that into `null`. The
+ * exception is a rate limit, which heddle waits out before calling again: it knows one by the
+ * error's `status` or `statusCode` (its own or its cause's), or a message like "HTTP 429 …".
  */
-export interface Backend {
-  (request: BackendRequest): Promise<unknown>;
-  /** It limits its own requests in flight (heddle's do), so `run()` need not cap its calls. */
-  paced?: boolean;
-}
+export type Backend = (request: BackendRequest) => Promise<unknown>;
 
 /** Jev accepts a plain question, or structured instructions carrying data beside it. */
 export type Instructions = string | Record<string, unknown> | unknown[];
@@ -143,13 +141,12 @@ export interface JudgeResponse {
 
 /**
  * A judge decides: Jev's request and answer shapes, with a `model` name that enters the journal
- * key so switching judges re-judges. A judgment that cannot be obtained throws.
+ * key so switching judges re-judges. A judgment that cannot be obtained throws; a rate limit is
+ * waited out, as for a `Backend`.
  */
 export interface Judge {
   (request: JudgeRequest): Promise<JudgeResponse>;
   model?: string;
-  /** As `Backend.paced`. */
-  paced?: boolean;
 }
 
 export type Thunk<T> = () => T | Promise<T>;

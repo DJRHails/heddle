@@ -72,5 +72,5 @@ export function judge({ apiKey, model = "jev-latest", inputUsdPerMillion, stage 
     }
     return reply;
   }
-  return Object.assign(judge, { model, paced: true });
+  return Object.assign(judge, { model });
 }
