@@ -34,6 +34,7 @@ import {
 import { MAX_SCHEMA_RETRIES, schemaErrors } from "../schema.ts";
 import type { Backend, JsonSchema, Meter, Usage } from "../types.ts";
 import { type Failure, Pacer } from "./pacer.ts";
+import { SharedPrefixes } from "./shared-prefix.ts";
 import { classifyHttp } from "./transport.ts";
 
 const RETURN_VALUE_CONTRACT =
@@ -96,10 +97,12 @@ function toUsage(model: LanguageModelV4, reply: LanguageModelV4GenerateResult): 
   };
 }
 
-/** What every request of one backend call shares: the model, its pacer, the abort, the meter. */
+/** What every request of one backend call shares. */
 interface Connection {
   model: LanguageModelV4;
   pacer: Pacer;
+  prefixes: SharedPrefixes;
+  sharedPrefix: string | undefined;
   signal: AbortSignal | undefined;
   meter: Meter | undefined;
 }
@@ -107,14 +110,21 @@ interface Connection {
 /** One provider request, sent when the pacer has room, metered whether or not it is used. */
 async function generate(
   options: Omit<LanguageModelV4CallOptions, "abortSignal">,
-  { model, pacer, signal, meter }: Connection,
+  { model, pacer, prefixes, sharedPrefix, signal, meter }: Connection,
 ): Promise<LanguageModelV4GenerateResult> {
-  const reply = await pacer.send({
-    attempt: () => Promise.resolve(model.doGenerate({ ...options, abortSignal: signal })),
-    failureOf,
-    work: ({ usage }) => REQUEST_OVERHEAD_TOKENS + (usage.outputTokens.total ?? 0),
-    signal,
-  });
+  const send = ({ ahead, headers }: { ahead: boolean; headers?: Record<string, string> }) =>
+    pacer.send({
+      attempt: () =>
+        Promise.resolve(model.doGenerate({ ...options, headers, abortSignal: signal })),
+      failureOf,
+      work: ({ usage }) => REQUEST_OVERHEAD_TOKENS + (usage.outputTokens.total ?? 0),
+      signal,
+      ahead,
+    });
+  const system = options.prompt.find((message) => message.role === "system")?.content ?? "";
+  const reply = await (sharedPrefix === undefined
+    ? send({ ahead: false })
+    : prefixes.send(model.modelId, `${system}\n${sharedPrefix}`, send));
   meter?.(toUsage(model, reply));
   return reply;
 }
@@ -128,6 +138,28 @@ function textOf(content: LanguageModelV4Content[]): string {
 
 function userText(text: string): LanguageModelV4Message {
   return { role: "user", content: [{ type: "text", text }] };
+}
+
+/** Anthropic caches only what a request marks, directly or through an OpenAI-compatible router. */
+const CACHE_MARKER = {
+  anthropic: { cacheControl: { type: "ephemeral" } },
+  openaiCompatible: { cache_control: { type: "ephemeral" } },
+};
+
+/** The call's opening message. For Claude its shared prefix is a part of its own, marked. */
+function openingMessage(
+  prompt: string,
+  { model, sharedPrefix }: Connection,
+): LanguageModelV4Message {
+  const isClaude = model.provider.startsWith("anthropic") || model.modelId.startsWith("anthropic/");
+  if (sharedPrefix === undefined || !isClaude) return userText(prompt);
+  return {
+    role: "user",
+    content: [
+      { type: "text", text: sharedPrefix, providerOptions: CACHE_MARKER },
+      { type: "text", text: prompt.slice(sharedPrefix.length) },
+    ],
+  };
 }
 
 function resolveModel(provider: AiSdkConfig["provider"], modelId: string): LanguageModelV4 {
@@ -150,21 +182,23 @@ export function aiSdkBackend({ provider, defaultModel }: AiSdkConfig): Backend {
   // One pacer per model of this backend, since providers limit each model separately. The API key
   // is inside the provider, so two backends pace separately but share a model's saved limit.
   const pacers = new Map<string, Pacer>();
+  const prefixes = new SharedPrefixes();
   function pacerFor(model: LanguageModelV4): Pacer {
     const pacer = pacers.get(model.modelId) ?? new Pacer(`${model.provider}/${model.modelId}`);
     pacers.set(model.modelId, pacer);
     return pacer;
   }
 
-  const backend: Backend = async ({ prompt, system, schema, model: id, maxTokens, signal, meter }) => {
-    const model = resolveModel(provider, id ?? defaultModel);
-    const connection = { model, pacer: pacerFor(model), signal, meter };
+  const backend: Backend = async (request) => {
+    const { prompt, sharedPrefix, system, schema, maxTokens, signal, meter } = request;
+    const model = resolveModel(provider, request.model ?? defaultModel);
+    const connection = { model, pacer: pacerFor(model), prefixes, sharedPrefix, signal, meter };
     const budget = maxTokens ?? 2048;
     if (!schema) {
       const contract = system ? `${system}\n\n${RETURN_VALUE_CONTRACT}` : RETURN_VALUE_CONTRACT;
       const reply = await generate(
         {
-          prompt: [{ role: "system", content: contract }, userText(prompt)],
+          prompt: [{ role: "system", content: contract }, openingMessage(prompt, connection)],
           maxOutputTokens: budget,
         },
         connection,
@@ -206,15 +240,32 @@ function parseReply(reply: LanguageModelV4GenerateResult): { payload?: unknown; 
 }
 
 /**
- * The system prompt for a schema call. The schema rides in the prompt as well as in
- * `responseFormat`, because a provider without native structured outputs (an OpenAI-compatible
- * server in `json_object` mode) drops the schema and keeps only "answer in JSON".
+ * The schema, in words. It rides in the prompt as well as in `responseFormat`, because a provider
+ * without native structured outputs (an OpenAI-compatible server in `json_object` mode) drops the
+ * schema and keeps only "answer in JSON".
  */
-function schemaSystem(system: string | undefined, schema: JsonSchema): string {
-  const contract =
+function schemaContract(schema: JsonSchema): string {
+  return (
     "Answer with a single JSON value that conforms to this JSON Schema, and nothing else — no" +
-    ` prose, no markdown fences:\n${JSON.stringify(schema)}`;
-  return system ? `${system}\n\n${contract}` : contract;
+    ` prose, no markdown fences:\n${JSON.stringify(schema)}`
+  );
+}
+
+/**
+ * A schema call's messages. The schema goes in the system prompt, or after everything else when
+ * the call shares a prefix: ahead of the shared text, each new schema would make it a new text.
+ */
+function schemaMessages(
+  { prompt, system, schema }: { prompt: string; system: string | undefined; schema: JsonSchema },
+  connection: Connection,
+): LanguageModelV4Message[] {
+  const contract = schemaContract(schema);
+  if (connection.sharedPrefix === undefined) {
+    const content = system ? `${system}\n\n${contract}` : contract;
+    return [{ role: "system", content }, userText(prompt)];
+  }
+  const opening = openingMessage(`${prompt}\n\n${contract}`, connection);
+  return system ? [{ role: "system", content: system }, opening] : [opening];
 }
 
 async function structured({
@@ -236,10 +287,7 @@ async function structured({
     name: SCHEMA_NAME,
     description: "The answer, as structured data matching the schema exactly.",
   };
-  const messages: LanguageModelV4Message[] = [
-    { role: "system", content: schemaSystem(system, schema) },
-    userText(prompt),
-  ];
+  const messages = schemaMessages({ prompt, system, schema }, connection);
   for (let attempt = 0; ; attempt += 1) {
     const reply = await generate(
       { prompt: messages, maxOutputTokens: budget, responseFormat },

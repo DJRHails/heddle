@@ -10,6 +10,12 @@ export type JsonSchema = Record<string, unknown>;
 
 /** The options an `agent` call carries; the semantic ones also enter the journal key. */
 export interface AgentOptions {
+  /**
+   * Text that several calls share, sent before the prompt with a blank line between. The answer
+   * and the journal key are those of the joined prompt; saying which part is shared lets the
+   * provider read it once and charge less for the rest.
+   */
+  prefix?: string;
   /** Force the answer through structured output matching this schema. */
   schema?: JsonSchema;
   system?: string;
@@ -44,8 +50,11 @@ export interface Usage {
 /** Where a backend or judge reports usage: once per provider request, retries included. */
 export type Meter = (usage: Usage) => void;
 
-export interface BackendRequest extends AgentOptions {
+export interface BackendRequest extends Omit<AgentOptions, "prefix"> {
+  /** The whole prompt, any shared prefix included. */
   prompt: string;
+  /** The start of `prompt` that other calls share: a hint for caching, safe to ignore. */
+  sharedPrefix?: string;
   signal?: AbortSignal;
   /** Report each provider request's usage here; the scheduler journals it with the call. */
   meter?: Meter;

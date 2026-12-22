@@ -24,7 +24,8 @@ belongs to an unrelated package, so install from GitHub ([Install](#install)).
 - [Design review](#design-review-what-this-is-and-what-it-deliberately-is-not) ·
   [Departures from the prior art](#departures-from-the-prior-art-claude-codes-workflow-tool-and-why) ·
   [Kept from the prior art](#kept-from-the-prior-art-because-it-is-right)
-- [Pacing and limits](#pacing-and-limits)
+- [Pacing and limits](#pacing-and-limits) ·
+  [Several questions about one text](#several-questions-about-one-text)
 - [Decisions: score, rank, then spend](#decisions-score-rank-then-spend)
 - [Context files](#context-files-a-leaf-that-manages-its-own-memory)
 - [API](#api) · [Worked example](#worked-example) · [Validation](#validation)
@@ -228,6 +229,38 @@ long waits. A backend or judge you write yourself gets a cautious default (the c
 16 at most) unless you mark it `paced: true`, since nothing else would hold it back. If either
 seam is unmarked, the ceiling covers both.
 
+### Several questions about one text
+
+Pass the shared text as `prefix`, and the provider reads it once and charges a fraction for the
+rest:
+
+```ts
+await w.parallel(questions.map((q) => () => w.agent(q, { prefix: chapter })));
+```
+
+The model sees `chapter`, a blank line, then the question, and the journal key is that of the joined
+prompt, so moving a text into `prefix` keeps an existing journal. For a text of about 1,000 tokens
+or more, heddle sends the first question alone and holds the rest until it is answered, then sends
+them ahead of other queued work, before the cache expires. All carry one `x-session-id`, which
+OpenRouter uses to keep them on one provider. For Claude the text is also marked, since Anthropic
+caches nothing unmarked.
+
+Measured live on 2026-12-22 through OpenRouter, on an 8,000-token text, two runs each. Costs are
+means and include the replies:
+
+| questions | text in the prompt | as `prefix` |
+| --- | --- | --- |
+| 8, Claude Haiku 4.5 | 0% and 0% read from cache, $0.070 | 87% and 87%, $0.019 |
+| 24, GLM 5.3 Flash | 48% and 31%, $0.022 | 86% and 91%, $0.011 |
+| 24 over four schemas, GLM 5.3 Flash | 12% and 12%, $0.026 | 50% and 91%, $0.017 |
+
+Keep `system` and `model` the same across the questions. A `schema` goes after the text, so
+different ones can share it, except on Anthropic and OpenAI, whose native structured output makes a
+new schema a new text; keep it the same there too.
+The cost is one round trip per text, and everything about one text depending on one provider.
+[Jev](#decisions-score-rank-then-spend) needs none of this: put all the questions in one `judge`
+or `rank` call.
+
 ## Decisions: score, rank, then spend
 
 The pattern to reach for: **score everything with a cheap judge, rank it in code, and give the
@@ -380,7 +413,7 @@ strips types natively, so `node script.ts` needs no build step, and the package 
   `AsyncLocalStorage` scope around a stage attributes cost per item. An `onCall` that throws
   fails the run (no primitive turns it into `null`); the call itself stays journaled as it
   settled. Spend on a call cut short by `signal` is not reported.
-- `w.agent(prompt, { system?, model?, maxTokens? })` → the final text, or `null` on terminal
+- `w.agent(prompt, { prefix?, system?, model?, maxTokens? })` → the final text, or `null` on terminal
   failure (journaled). `w.agent<T>(prompt, { schema, … })` → `T | null`: the schema guarantees
   the shape and `T` names it.
 - `w.parallel(thunks)` → array with `null` for failures; rejects only on an abort or
@@ -402,8 +435,9 @@ strips types natively, so `node script.ts` needs no build step, and the package 
   `ContextFile` the model manages itself. `file.step(observation)` → the reply text, or `null`
   on terminal failure (file untouched). `file.step<T>(observation, { schema })` → `T | null`.
   `file.text` is the live file and `file.steps` counts settled steps.
-- Backends (`Backend`) are plain async functions `({prompt, system, schema, model, maxTokens,
-  signal, meter}) → result`; `aiSdkBackend({provider, defaultModel})` drives any AI SDK
+- Backends (`Backend`) are plain async functions `({prompt, sharedPrefix?, system, schema, model,
+  maxTokens, signal, meter}) → result`, where `prompt` is always whole and `sharedPrefix` only says
+  how much of its start is shared; `aiSdkBackend({provider, defaultModel})` drives any AI SDK
   provider through the specification's low-level `doGenerate`. Faults (408/409/5xx and network
   failures) retry three times with backoff; rate limits are the pacer's (see "Pacing and
   limits"). The Agent SDK drops in behind the
@@ -552,7 +586,7 @@ illustrate the behaviour, not as measurements.
 - `npm run check` — `tsc --noEmit` over `src`, `test`, `examples` and `evals` (strict, with
   `noUncheckedIndexedAccess` and `erasableSyntaxOnly`, so every file also runs under Node's
   type stripping), `oxlint`, then the tests. `npm run build` emits `dist/` with declarations.
-- `npm test` — 152 tests against stub backends and judges, mocked fetch and fixture records. The
+- `npm test` — 161 tests against stub backends and judges, mocked fetch and fixture records. The
   monitor-eval tests (metrics, pricing, the harness's cost attribution, each arm, each
   converter's rendering and label checks) are summarised in [`evals/README.md`](evals/README.md);
   the rest cover the library. Metering: usage reported to `onCall` live and again on replay
@@ -570,7 +604,8 @@ illustrate the behaviour, not as measurements.
   repeats; abort unwinding in-flight calls; the concurrency ceiling. Pacing, on a fake clock:
   climbing to a hard cap without losing a request, keeping up with token buckets, settling on a
   provider that queues, `Retry-After`, giving up on an empty account or a long outage, and saved
-  limits. Run limits: 1,200 calls with no `null`, and `maxAgents`, `maxUsd` and an empty account
+  limits. Shared prefixes: the first request alone and the rest together, ahead of other texts, under
+  one session id; the marker for Claude; journals that survive the move. Run limits: 1,200 calls with no `null`, and `maxAgents`, `maxUsd` and an empty account
   each ending the run. Decisions:
   `judge` with one question and with many in one request, throwing on an outage or a missing
   answer; `rank` ordering, ties, `by`, unscored items kept apart, and a new `by` replaying the
