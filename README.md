@@ -255,7 +255,8 @@ means and include the replies:
 | 24 over four schemas, GLM 5.3 Flash | 12% and 12%, $0.026 | 50% and 91%, $0.017 |
 
 Keep `system` and `model` the same across the questions. A `schema` goes after the text, so
-different ones can share it, though some providers put the schema first themselves and share less.
+different ones can share it, except on Anthropic and OpenAI, whose native structured output makes a
+new schema a new text; keep it the same there too.
 The cost is one round trip per text, and everything about one text depending on one provider.
 [Jev](#decisions-score-rank-then-spend) needs none of this: put all the questions in one `judge`
 or `rank` call.
