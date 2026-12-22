@@ -54,7 +54,7 @@ describe("cost breakdown", () => {
     })));
     vi.stubGlobal("fetch", fetchMock);
     const journalPath = join(mkdtempSync(join(tmpdir(), "heddle-cost-")), "run.jsonl");
-    const script = async (w: Workflow) => w.feels("state", "question");
+    const script = async (w: Workflow) => w.judge("state", { type: "noul", instructions: "question" });
     const jev = judge({ apiKey: "test", inputUsdPerMillion: 0.042, stage: "screen" });
     const reports: CallReport[] = [];
     const backend = async () => "unused";
