@@ -230,6 +230,19 @@ describe("journal and resume", () => {
     expect(resumed).toEqual(["call-1", "call-2"]); // both occurrences replayed, none re-run
     expect(n).toBe(2);
   });
+
+  it("resumes a journal bigger than the chunks it is read in, characters split across them included", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "heddle-"));
+    const journalPath = join(dir, "journal.jsonl");
+    // 3 MB of 3-byte characters, read 1 MB at a time: 3 does not divide the chunk, so some straddle.
+    const prompts = ["a", "b"].map((name) => `${name}${"€".repeat(1_000_000)}`);
+    const script = async (w: Workflow) => w.parallel(prompts.map((prompt) => () => w.agent(prompt)));
+    const first = await run(script, { backend: echoBackend().backend, journalPath });
+
+    const { backend, calls } = echoBackend();
+    expect(await run(script, { backend, journalPath, resume: true })).toEqual(first);
+    expect(calls).toEqual([]);
+  });
 });
 
 describe("caps and abort", () => {
