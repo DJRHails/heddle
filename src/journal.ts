@@ -15,7 +15,8 @@
  */
 
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, openSync, readSync } from "node:fs";
+import { StringDecoder } from "node:string_decoder";
 
 import type { AgentOptions, Question, Usage } from "./types.ts";
 
@@ -77,6 +78,29 @@ function digest(value: unknown): string {
   return createHash("sha256").update(stableStringify(value)).digest("hex").slice(0, 32);
 }
 
+const CHUNK_BYTES = 1 << 20;
+
+/** A file's lines, read a chunk at a time: a journal can outgrow the longest string Node allows (512 MB). */
+function* linesOf(path: string): Generator<string> {
+  const file = openSync(path, "r");
+  try {
+    const chunk = Buffer.alloc(CHUNK_BYTES);
+    const decoder = new StringDecoder("utf8");
+    let partial: string[] = [];
+    for (let read = readSync(file, chunk); read > 0; read = readSync(file, chunk)) {
+      const [first = "", ...rest] = decoder.write(chunk.subarray(0, read)).split("\n");
+      partial.push(first);
+      for (const next of rest) {
+        yield partial.join("");
+        partial = [next];
+      }
+    }
+    yield partial.join("") + decoder.end();
+  } finally {
+    closeSync(file);
+  }
+}
+
 export class Journal {
   readonly path: string | null;
   seq = 0;
@@ -89,7 +113,7 @@ export class Journal {
   constructor(path: string | null, { resume = false }: { resume?: boolean } = {}) {
     this.path = path;
     if (path && resume && existsSync(path)) {
-      for (const line of readFileSync(path, "utf8").split("\n")) {
+      for (const line of linesOf(path)) {
         if (!line.trim()) continue;
         const entry = JSON.parse(line) as JournalEntry;
         this.seq = Math.max(this.seq, entry.seq ?? 0);
