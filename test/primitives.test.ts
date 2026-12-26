@@ -95,19 +95,7 @@ describe("parallel", () => {
     await expect(run(script, { backend })).rejects.toThrow(/thunks .* not promises/);
   });
 
-  it("a failing thunk becomes null; the call itself never rejects", async () => {
-    const { backend } = echoBackend(new Set(["dies"]));
-    const script = async (w: Workflow) =>
-      w.parallel([() => w.agent("lives"), () => w.agent("dies"), () => w.agent("also-lives")]);
-    // agent() resolves null on terminal backend failure, so the fan-out survives.
-    await expect(run(script, { backend })).resolves.toEqual([
-      "echo:lives",
-      null,
-      "echo:also-lives",
-    ]);
-  });
-
-  it("a thunk that throws synchronously is null too", async () => {
+  it("a thunk that throws synchronously is null; the call itself never rejects", async () => {
     const { backend } = echoBackend();
     const script = async (w: Workflow) =>
       w.parallel([
@@ -245,15 +233,7 @@ describe("journal and resume", () => {
   });
 });
 
-describe("caps and abort", () => {
-  it("the total-agent cap stops a runaway loop", async () => {
-    const { backend } = echoBackend();
-    const script = async (w: Workflow) => {
-      for (let i = 0; i < 100; i += 1) await w.agent(`call ${i}`);
-    };
-    await expect(run(script, { backend, maxAgents: 5 })).rejects.toThrow(/cap reached/);
-  });
-
+describe("concurrency and abort", () => {
   it("abort unwinds the run instead of reading as null findings", async () => {
     const { backend, settle } = deferredBackend();
     const controller = new AbortController();

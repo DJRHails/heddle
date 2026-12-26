@@ -594,7 +594,7 @@ illustrate the behaviour, not as measurements.
 - `npm run check` — `tsc --noEmit` over `src`, `test`, `examples` and `evals` (strict, with
   `noUncheckedIndexedAccess` and `erasableSyntaxOnly`, so every file also runs under Node's
   type stripping), `oxlint`, then the tests. `npm run build` emits `dist/` with declarations.
-- `npm test` — 161 tests against stub backends and judges, mocked fetch and fixture records. The
+- `npm test` — tests against stub backends and judges, mocked fetch and fixture records. The
   monitor-eval tests (metrics, pricing, the harness's cost attribution, each arm, each
   converter's rendering and label checks) are summarised in [`evals/README.md`](evals/README.md);
   the rest cover the library. Metering: usage reported to `onCall` live and again on replay

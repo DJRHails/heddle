@@ -7,7 +7,24 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { aiSdkBackend } from "../src/backends/ai-sdk.ts";
 import { limitsPath } from "../src/backends/saved-limits.ts";
-import { run, type Backend, type Judge, type Workflow } from "../src/index.ts";
+import {
+  run as start,
+  type Backend,
+  type Judge,
+  type RunOptions,
+  type Script,
+  type Workflow,
+} from "../src/index.ts";
+
+/** Run a script with the clock turned as fast as its timers allow, so no backoff is waited out. */
+async function run<Result>(script: Script<unknown, Result>, options: RunOptions): Promise<Result> {
+  const [settled] = await Promise.all([
+    Promise.allSettled([start(script, options)]),
+    vi.runAllTimersAsync(),
+  ]);
+  if (settled[0].status === "rejected") throw settled[0].reason;
+  return settled[0].value;
+}
 
 const nap = (ms: number) => new Promise((resolveNap) => setTimeout(resolveNap, ms));
 
@@ -59,10 +76,13 @@ function ownBackend(reply: (prompt: string) => Promise<unknown>): Backend {
 }
 
 beforeEach(() => {
+  // Not Date: a run swaps in a guarded Date of its own, and restoring both leaves neither.
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
   vi.stubEnv("XDG_CACHE_HOME", mkdtempSync(join(tmpdir(), "heddle-paced-")));
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllEnvs();
 });
 
@@ -112,9 +132,8 @@ describe("a backend or judge heddle did not write", () => {
     const items = Array.from({ length: 20 }, (_, i) => i);
     const script = (w: Workflow) =>
       Promise.all([fanOut(20)(w), w.rank(items, { even: "Even." })]);
+    setTimeout(() => stop.abort(), 20);
     const running = run(script, { backend, signal: stop.signal });
-    await nap(20);
-    stop.abort();
     await expect(running).rejects.toThrow(/aborted/);
     expect(started).toBe(8);
   });

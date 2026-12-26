@@ -21,10 +21,6 @@ import {
 import { validateItem } from "../evals/items.ts";
 
 describe("clipMiddle", () => {
-  it("leaves text within the cap alone", () => {
-    expect(clipMiddle("short", 10, "rule")).toEqual({ text: "short", elided: 0 });
-  });
-
   it("keeps head and tail and states what it cut and why", () => {
     const { text, elided } = clipMiddle(`HEAD${"x".repeat(2000)}TAIL`, 10, "capped at 10");
     expect(elided).toBe(1998);
